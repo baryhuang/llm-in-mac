@@ -1,8 +1,7 @@
 # Compiler and Runtime Architecture
 
-Status: the repository contains measured model-target implementations for
-Qwen3.8-27B, Qwen3.5-0.8B, Whisper small.en and MiniMax-H3, plus an earlier
-restricted Gemma 4 E2B artifact. MiniMax-H3 has portable C planners and a
+Status: the repository contains measured Apple Silicon C/Metal implementations
+of Qwen3.8-27B and MiniMax-H3. MiniMax-H3 has portable C planners and a
 real-weight Apple M3 Pro runtime through tokenizer, 50-layer conditioner, H3,
 both VAEs and mux. Its corrected 864×480×124 Turbo-4 functional and visual
 smoke gates pass; official full-precision parity and the speed target remain
@@ -12,24 +11,24 @@ cross-model compiler is not complete.
 ## Output
 
 ```text
-checkpoint + tokenizer + workload profile + target profile
+checkpoint + tokenizer + workload profile + Mac target profile
                          |
                          v
                   offline compiler
                          |
                          v
-             C executable + packed image
+       C/Metal executable + packed image
 ```
 
-Compilation may use large development machines and long searches. The deployment target executes a fixed graph and image. It does not load Python, a training stack, or a general inference framework.
+Compilation may run long searches. The Mac executes a fixed graph and image. It does not load Python, a training stack, or a general inference framework.
 
 ## Components
 
 | Component | Owns |
 |---|---|
-| Deployment profile | prompt/input schema, output schema, limits, validation data; label sets only for restricted specializations |
+| Deployment profile | prompt/input schema, output schema, limits, validation data |
 | Model adapter | checkpoint import, tokenizer, graph, exact rewrites, numerical oracle |
-| Target backend | CPU/NPU kernels, tensor layout, static memory, transfer boundary, threads, prefetch and mapping policy |
+| Target backend | Metal compute kernels and CPU glue, tensor layout, static memory, CPU/GPU hand-off, threads and mapping policy |
 | Runtime | input validation, fixed graph execution, output formatting |
 
 Application labels do not belong in the target backend. Model layer names do not belong in the deployment profile.
@@ -41,7 +40,7 @@ A release must pin:
 - checkpoint, tokenizer, and reference revisions;
 - input and output contracts;
 - fixed prompt text and variable-field rules;
-- CPU ISA, core/cache topology, accelerator API/data types, shared-memory topology, RAM and storage constraints;
+- Mac model, Apple Silicon chip, GPU core count, Metal version, unified-memory size and macOS version;
 - image-size, RSS, swap, latency, and quality gates;
 - search, held-out, boundary, and out-of-domain data partitions.
 
@@ -52,32 +51,20 @@ Changing any item creates a new artifact and requires validation again.
 1. Validate and pin every input.
 2. Import the architecture graph and reference implementation.
 3. Apply architecture-preserving rewrites.
-4. Expand any bounded input profile and record reachable states or tokens.
-5. Search quantization, codebooks, pruning, layout, and schedules.
-6. Emit the packed image and C runtime configuration.
-7. Compare numerical boundaries and task outputs with the reference.
-8. Measure memory, swap, cold/warm latency, and output behavior on the target.
-9. Release only when the declared gates pass.
+4. Choose quantization, layout, and schedules.
+5. Emit the packed image and C/Metal runtime configuration.
+6. Compare numerical boundaries and task outputs with the reference.
+7. Measure memory, swap, cold/warm latency, and output behavior on the Mac.
+8. Release only when the declared gates pass.
 
-The target does not repeat steps 1-6.
-
-## Bounded-input specialization
-
-A deployment may contain a fixed prefix, a finite set of templates, and schema-limited fields. The compiler may then precompute fixed-prefix state, remove unreachable embedding rows, restrict output rows, or select length-specific layouts.
-
-These removals require proof from the input contract. A free-text field normally requires the full tokenizer and all reachable token rows. Inputs outside the compiled contract must be rejected or sent to another artifact.
-
-The current Gemma 4 artifact is more restricted: it stores twelve complete token sequences and accepts only their numeric case indices. See [`REVIEW.html`](REVIEW.html).
-
-Task outputs are defined by the prompt at run time, not by the compiled artifact. The default runtime carries the tokenizer and the full output head, accepts a prompt and an optional per-invocation set of allowed answers, and scores only the requested answer rows after prefill; with no answer set it generates tokens normally. A fixed compiled-in label set — including the binary one-bit case with the `W_1 - W_0` decision-only rewrite — is an optional restricted specialization for extreme targets, not the contract. The first Gemma 4 artifact is such a special case.
+The runtime does not repeat steps 1-5.
 
 ## Prefix state reuse
 
-Bounded-input specialization precomputes fixed-prefix state offline, when the
-prefix is known to the compiler. An agent front end does not offer that: its
-fixed prefix is the system turn holding instructions and tool schemas, it is
-assembled by the client, and it arrives only with the request. The same lever
-applies at run time if the runtime can checkpoint and rewind its own state.
+An agent front end sends a long fixed prefix with every request: the system
+turn holding instructions and tool schemas. It is assembled by the client and
+arrives only with the request, so it cannot be precomputed offline. It can be
+reused at run time if the runtime can checkpoint and rewind its own state.
 
 Two properties put this in the runtime rather than in a serving layer.
 
@@ -135,13 +122,13 @@ Reading a checkpoint is not model support. Support requires graph execution, ref
 
 ## Target-backend requirements
 
-- record CPU ISA, cores, caches, accelerator, NUMA, RAM, storage, ABI, driver/runtime versions, and page size;
-- generate scalar, ISA-specific, and selected accelerator kernels;
-- define matrix order, alignment, block format, and prefetch policy;
-- define which graph regions stay on CPU and which execute on an accelerator; account for dispatch, synchronization, and copies;
+- record the Mac model, chip, CPU and GPU core counts, unified memory, macOS and Metal versions, and page size;
+- write Metal kernels for the exact shapes and quantization layouts the graph executes, with CPU reference paths for checking them;
+- define matrix order, alignment and block format;
+- define which graph regions stay on the CPU and which run on the GPU; account for command-buffer submission, synchronization and copies in unified memory;
 - use a bounded arena and fixed state lifetimes;
 - define thread partitions and deterministic reductions;
-- keep the model image resident when decode repeatedly visits its weights.
+- keep the model image mapped and resident when decode repeatedly visits its weights.
 
 Analytical bandwidth estimates are not benchmark results.
 
@@ -172,31 +159,30 @@ Smoke examples are recorded as smoke examples. They do not establish product qua
 
 ## Repository contract
 
-A released artifact is one point in a cross product with two axes: one pinned model and one pinned CPU/SoC target. The classification order is fixed — model first, CPU/SoC target second:
+A released artifact is one pinned model on one pinned Mac. The classification order is fixed — model first, machine second:
 
 ```text
-tools/                            commands users invoke directly: run, serve, monitor,
-                                  compare and probe hardware
+tools/                            commands users invoke directly: run, serve, monitor
+                                  and compare
 compiler/                         offline checkpoint inspection, packing and reference tools;
                                   never required by the deployed runtime
 models/<model>/                   model axis: profile, pins, graph record, reference outputs
-models/<model>/targets/generic/   the model's C runtime with model-axis optimizations only,
-                                  portable to any CPU
-models/<model>/targets/<soc>/     target axis: CPU/SoC and accelerator pin, specialized kernels,
-                                  layouts, and results measured for this model x target pair
+models/<model>/targets/generic/   portable C code with model-axis logic only (planners,
+                                  layouts, schedulers), where present
+models/<model>/targets/apple-<chip>/
+                                  machine pin, Metal shaders, Objective-C backends, layouts,
+                                  and results measured for this model on this Mac
   commands/                       command front ends compiled into build artifacts
   benchmarks/                     target-specific performance harnesses
   validation/                     numerical and low-level debugging programs
-tests/                            committed small fixtures and tests
+tests/                            weight-free C regression tests
 ```
 
 - The model directory holds everything independent of the target: input profile, checkpoint and tokenizer pins, graph constants, and reference outputs.
-- `targets/generic/` holds the model's runtime source carrying only model-axis optimizations; it is the portable CPU starting point every pinned target builds from.
-- Each `targets/<soc>/` directory holds everything specific to one model x target combination: CPU/SoC pin, optional accelerator boundary, kernel, layout and schedule choices, and benchmarks measured on that hardware.
+- `targets/generic/`, where present, holds portable C source carrying only model-axis logic that the pinned target builds on.
+- Each `targets/apple-<chip>/` directory holds everything specific to one model on one Mac: machine pin, CPU/GPU boundary, kernel, layout and schedule choices, and benchmarks measured on that hardware.
 - `tools/` is a user interface, not a holding directory for target source. Offline packers belong under `compiler/`; command sources, benchmarks and validation programs live with the model or model-target they exercise.
-- Changing either axis creates a new combination that requires its own validation. Results never transfer between combinations.
-
-No Gemma 4 CPU target has been selected yet. The current Gemma 4 E2B results under `models/gemma-4-e2b/` were measured on an unpinned two-vCPU development machine; they move into the first pinned target directory when a target is selected.
+- Changing the model or the machine creates a new combination that requires its own validation. Results never transfer between combinations.
 
 Cross-model contracts stay in this file. Checkpoints, generated model images, binaries, machine credentials, and access tokens are not committed.
 
@@ -205,7 +191,4 @@ Current model records:
 | Model | Measured target |
 |---|---|
 | [Qwen3.8-27B](models/qwen3.8-27b/) | [Apple M3 Pro](models/qwen3.8-27b/targets/apple-m3-pro/) |
-| [Qwen3.5-0.8B](models/qwen3.5-0.8b/) | [Amlogic A113X](models/qwen3.5-0.8b/targets/a113x/) |
-| [Whisper small.en](models/whisper-small.en/) | [Amlogic A113X](models/whisper-small.en/targets/a113x/) |
-| [Gemma 4 E2B](models/gemma-4-e2b/) | unpinned legacy development machine |
 | [MiniMax-H3](models/minimax-h3/) | [Apple M3 Pro](models/minimax-h3/targets/apple-m3-pro/); corrected 864×480×124 N-to-N smoke gate passed, speed and official-parity gates open |

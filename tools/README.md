@@ -35,11 +35,10 @@ four-evaluation profile, set `MINIMAX_H3_TURBO_ADAPTER` to an absolute
 `file://` path for the pinned v4-600 EMA adapter. The command validates its
 size and SHA-256 before starting inference.
 
-## Hardware and comparison
+## Comparison
 
 | Path | Direct use |
 |---|---|
-| `target_probe.c` | Built by `make linux-tools`; records CPU topology, ISA and memory bandwidth for a target |
 | `compare/run_all_sets.sh` | Runs the fixed Qwen3.8 workload set through mlx-lm, oMLX and llama.cpp |
 | `compare/*.py` | Support programs called by `run_all_sets.sh` |
 
@@ -52,6 +51,4 @@ size and SHA-256 before starting inference.
 | Qwen3.8 compiled command front ends | [`commands/`](../models/qwen3.8-27b/targets/apple-m3-pro/commands/) |
 | Qwen3.8 kernel benchmarks | [`benchmarks/`](../models/qwen3.8-27b/targets/apple-m3-pro/benchmarks/) |
 | Qwen3.8 numerical/debug validation | [`validation/`](../models/qwen3.8-27b/targets/apple-m3-pro/validation/) |
-| Whisper small.en command source | [`models/whisper-small.en/commands/`](../models/whisper-small.en/commands/) |
-| Whisper small.en benchmarks and checks | [`benchmarks/`](../models/whisper-small.en/benchmarks/) · [`validation/`](../models/whisper-small.en/validation/) |
 | Automated regression tests | [`tests/`](../tests/) |

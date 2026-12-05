@@ -1,6 +1,6 @@
 /* Live API-state test for the async decode interface. Requires the packed
  * model directory and metallib, so it is a separate target and is not part
- * of the fixture-only `make test` suite. */
+ * of the weight-free `make test` suite. */
 
 #include "qwen38_m3_decode.h"
 #include "qwen38_m3_global_image.h"

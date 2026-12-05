@@ -1,88 +1,128 @@
-# llm-in-c
+# llm-in-mac
 
-Model-specific inference runtimes, offline weight packers, and hardware-specific optimizations for text, speech, and video generation.
+Native inference runtimes for large generative models on Apple Silicon, written in C and Objective-C directly against the Metal API.
 
-The repository contains custom C runtimes, Objective-C/Metal backends for Apple Silicon, and C++ integrations with upstream runtimes. Implementations and measurements are organized by model and target hardware. Checkpoints and packed model weights are obtained or generated separately.
+Each runtime is built for one model on one machine. The model graph is fixed at compile time, weights are packed offline into memory-mapped images, and every hot path is a Metal compute kernel specialized for that model's tensor shapes and quantization layout. Inference runs in a single native process with no Python, PyTorch, MLX, GGML, or other general-purpose framework in the loop.
+
+## Models
+
+| Model | Task | Capabilities |
+|---|---|---|
+| [Qwen3.8-27B](models/qwen3.8-27b/README.md) | Text generation | Resident chat, batched prompt prefill, sampling, adaptive multi-token prediction (MTP), prefix state reuse, and an OpenAI-compatible local HTTP API |
+| [MiniMax-H3](models/minimax-h3/README.md) | Video and audio generation | Text- and image-conditioned video with synchronized stereo audio: tokenizer, text conditioner, H3 transformer, video and audio VAEs, and MP4 output |
+
+Both runtimes are developed and measured on a MacBook Pro with an Apple M3 Pro (11-core CPU, 14-core GPU) and 36 GB of unified memory. Build procedures, pinned checkpoints, measurements, and correctness checks are documented per target:
+
+- [Qwen3.8-27B on Apple M3 Pro](models/qwen3.8-27b/targets/apple-m3-pro/README.md)
+- [MiniMax-H3 on Apple M3 Pro](models/minimax-h3/targets/apple-m3-pro/README.md)
+
+Recorded results apply to the stated model, quantization, hardware, and inputs.
+
+## Design
+
+| Principle | Implementation |
+|---|---|
+| Fixed graph | Each runtime executes one known architecture. Layer counts, tensor shapes, and buffer lifetimes are compile-time constants. |
+| Offline packing | Packers verify the SHA-256 of every source checkpoint and emit immutable images with a format magic, version, source hash, and tensor metadata. The runtime maps these images and rejects any mismatch. |
+| Specialized Metal kernels | Shaders are written for the exact matrix shapes, affine Q4/Q8 layouts, and sequence-length buckets the model uses. |
+| Owned state | The runtime owns KV caches and recurrent state directly, which enables checkpointing and restoring conversation prefixes inside the engine. |
+| Thin front ends | Shell and Python tools handle terminals, HTTP, and UI integration; all inference stays in the C/Metal process. |
+
+[`ARCHITECTURE.md`](ARCHITECTURE.md) describes the compiler and runtime contracts in detail.
 
 ## Repository layout
 
 | Path | Contents |
 |---|---|
-| [`models/`](models/) | Model documentation, source pins, runtime code, target build scripts, patches, and results |
-| [`compiler/`](compiler/) | Offline checkpoint readers, weight/image packers, reference implementations, and fixture generators |
-| [`tools/`](tools/) | Chat and HTTP launchers, video generation, voice services, hardware probes, and comparison scripts |
-| [`tests/`](tests/) | Python unit tests, C regression tests, and small numerical fixtures |
-| [`artifacts/`](artifacts/) · [`output/pdf/`](output/pdf/) | Saved reports and exported reviews |
-| [`Makefile`](Makefile) | Builds for local runtimes, packers, benchmarks, and tests; outputs go to `build/` |
+| [`models/`](models/) | Per-model documentation, source pins, C/Objective-C runtime code, Metal shaders, benchmarks, and results |
+| [`compiler/`](compiler/) | Offline checkpoint readers and weight-image packers |
+| [`tools/`](tools/) | Chat and HTTP launchers, video generation, monitoring, and comparison scripts |
+| [`tests/`](tests/) | C regression tests |
+| [`Makefile`](Makefile) | Builds runtimes, packers, benchmarks, and tests into `build/` |
 
-Within `models/<model>/`, `targets/generic/` holds shared CPU implementations where present; `targets/<hardware>/` holds specialized code or upstream integration files and target records. Some models also separate command front ends, benchmarks, and numerical checks into `commands/`, `benchmarks/`, and `validation/`.
+Within `models/<model>/`, `targets/apple-m3-pro/` holds the Metal shaders, Objective-C backends, and measured results. `targets/generic/` holds portable C planning code that the Metal runtime builds on. Command front ends, benchmarks, and numerical checks live in `commands/`, `benchmarks/`, and `validation/`.
 
-## Implemented models and targets
+## Requirements
 
-The links below contain build procedures, dependencies, recorded outputs, and measurement details. Scope varies by target, from restricted test profiles to resident services.
+- macOS on Apple Silicon
+- Xcode with the Metal compiler (`xcrun metal`)
+- A C11 and Objective-C compiler, and Make
+- Python 3 for the HTTP server and helper scripts
+- Model checkpoints, downloaded separately at the revisions pinned in each model's documentation
 
-| Model | Target and implementation | Demonstrated behavior |
-|---|---|---|
-| Qwen3.8-27B | [Apple M3 Pro](models/qwen3.8-27b/targets/apple-m3-pro/README.md): custom C/Metal | Text generation, resident chat, batched prefill, sampling, adaptive multi-token prediction (MTP), and local HTTP serving |
-| Qwen3.8-27B | [Jetson Orin Nano Super](models/qwen3.8-27b/targets/jetson-orin/README.md): patched llama.cpp/CUDA | IQ1_S text generation and serving; recorded interactive turns took 114–156 seconds with substantial swap |
-| Qwen3.5-0.8B | [Amlogic A113X](models/qwen3.5-0.8b/targets/a113x/README.md): C11/NEON, shared generic C implementation | Runtime tokenization, caller-supplied answer scoring, and greedy text generation with Q4/Q8 weights |
-| MiniMax-H3 | [Apple M3 Pro](models/minimax-h3/targets/apple-m3-pro/README.md): custom C/Metal | Text- and image-conditioned video with audio, including tokenizer, text conditioner, H3 transformer, video/audio VAEs, and MP4 output |
-| MiniMind-O | [A113X](models/minimind-o/targets/a113x/README.md) · [RK3588](models/minimind-o/targets/rk3588/README.md): native C/NEON | Resident speech-to-speech prototype with SenseVoice, Thinker/Talker, streaming Mimi decoding, and ALSA capture/playback; A113X output cadence remains slower than real time |
-| MOSS-TTS-Nano-100M | [A113X](models/moss-tts-nano/targets/a113x/README.md): patched audio.cpp/GGML | Q8_0 voice cloning and resident synthesis with an incremental KV cache |
-| Whisper small.en | [A113X](models/whisper-small.en/targets/a113x/README.md): custom C11/NEON, shared generic C implementation | WAV-to-English transcription with a log-Mel front end and cached decoder; the recorded 11-second sample takes about 45 seconds |
-| Whisper large-v3 | [Jetson Orin](models/whisper-large-v3/targets/jetson-orin/README.md): patched whisper.cpp/CUDA | Transcription with fused CUDA kernels, checked against upstream on a pinned 32-file LibriSpeech subset |
-| Whisper large-v3-turbo | [Jetson Orin](models/whisper-large-v3-turbo/targets/jetson-orin/README.md): patched whisper.cpp/CUDA; [A113X](models/whisper-large-v3-turbo/targets/a113x/README.md): C11/NEON; [RK3588](models/whisper-large-v3-turbo/targets/rk3588/README.md): C++17/RKNPU2 | Transcription measured on each target; the RK3588 FP16 result covers one audio file |
-| Gemma 4 E2B | [Generic CPU](models/gemma-4-e2b/README.md): C11/Q4 | Complete 35-layer text graph for a fixed two-label test profile with compiled inputs |
+Weights, packed images, and build outputs are not stored in the repository.
 
-Target `results.json` files, benchmark records, and HTML reviews preserve the measured workloads and correctness checks. Their results apply to the recorded model, quantization, hardware, and input set.
+## Build
 
-## Build and run
+Run all commands from the repository root.
 
-Run commands from the repository root. Builds and model preparation are target-specific; the guides above document their toolchains and required weights.
+```sh
+make all
+```
 
-### Tests
+This builds both runtimes, their Metal libraries, and the weight packers. Individual targets, such as `make qwen38-m3-chat` or `make minimax-h3-m3-e2e`, build one component.
 
-The default test suite uses a C11 compiler, Make, Python 3, and NumPy:
+## Test
 
 ```sh
 make test
 ```
 
-It runs Python unit tests and C checks for layer fixtures, image parsing, hashing, sampling, threading, and MiniMax-H3 helpers. Small fixtures are committed. Regenerating the MiniMind-O fixture requires PyTorch. Tests using full model weights or Metal execution have separate build targets and require the corresponding model images.
+The test suite checks safetensors parsing, hashing, sampling, and the MiniMax-H3 planning code. It requires only a C compiler and Make; it uses no model weights and no GPU. Tests that execute the full model on Metal are described in [`tests/README.md`](tests/README.md).
 
-### Qwen3.8 chat on Apple Silicon
+## Run Qwen3.8-27B
 
-Requires a C11/Objective-C compiler and Apple Metal command-line tools. The recorded target is an M3 Pro with 36 GB unified memory.
+Build the runtime and packers:
 
 ```sh
 make qwen38-m3-generate qwen38-m3-chat qwen38-tools qwen38-mtp-pack
 ```
 
-Prepare the pinned checkpoint and runtime images using the [compilation guide](models/qwen3.8-27b/targets/apple-m3-pro/README.md#compile-the-model-images), then start terminal chat:
+Pack the pinned checkpoint into runtime images by following the [compilation guide](models/qwen3.8-27b/targets/apple-m3-pro/README.md#compile-the-model-images), then start a terminal chat:
 
 ```sh
 QWEN38_MODEL_DIR=/path/to/qwen38-runtime tools/qwen38_chat.sh --terminal
 ```
 
-For the local OpenAI-compatible API, run:
+Serve the OpenAI-compatible API:
 
 ```sh
 python3 tools/qwen38_serve.py --model-dir /path/to/qwen38-runtime
 # API base URL: http://127.0.0.1:8199/v1
 ```
 
-Python handles HTTP requests; inference runs in the resident C/Metal process.
+The server forwards requests to one resident C/Metal process. [`tools/codex-qwen`](tools/codex-qwen) and [`tools/opencode-qwen`](tools/opencode-qwen) run the Codex CLI and opencode against it.
 
-## Other tools
+## Run MiniMax-H3
+
+Build the runtime:
+
+```sh
+make minimax-h3-m3-e2e
+```
+
+Prepare the weights as described in the [target guide](models/minimax-h3/targets/apple-m3-pro/README.md), then generate a clip from a prompt:
+
+```sh
+MINIMAX_H3_TEXT_ENCODER=/path/to/text_encoder.safetensors \
+  tools/minimax_h3_generate.sh "a jeweled hummingbird hovering beside a red flower"
+```
+
+The default output is 128×128 at 24 fps with 22 frames. `MINIMAX_H3_WIDTH`, `MINIMAX_H3_HEIGHT`, `MINIMAX_H3_FRAMES`, and `MINIMAX_H3_SEED` override the geometry and seed. Generation is fully offline and exits if any required weight file is missing.
+
+## Tools
 
 | Entry point | Purpose |
 |---|---|
-| [`tools/minimax_h3_generate.sh`](tools/minimax_h3_generate.sh) | Generate video and audio from a prompt using prepared local MiniMax-H3 weights |
+| [`tools/qwen38_chat.sh`](tools/qwen38_chat.sh) | One-shot prompts, resident terminal chat, and Chatbox setup |
+| [`tools/qwen38_serve.py`](tools/qwen38_serve.py) | OpenAI-compatible HTTP API over the resident runtime |
+| [`tools/qwen38_monitor.py`](tools/qwen38_monitor.py) | Record CPU, GPU, and memory usage on Apple Silicon |
+| [`tools/codex-qwen`](tools/codex-qwen) · [`tools/opencode-qwen`](tools/opencode-qwen) | Run coding agents against the local model |
+| [`tools/minimax_h3_generate.sh`](tools/minimax_h3_generate.sh) | Generate video and audio from a prompt |
 | [MiniMax-H3 ComfyUI nodes](tools/comfyui/minimax_h3_native/README.md) | Text and image input, queueing, and output display for the native runtime |
-| [ThreeHub voice tools](tools/threehub-voice/README.md) | Resident Whisper → Qwen → MOSS voice assistant, plus launchers for native MiniMind-O speech services |
-| [`tools/qwen38_monitor.py`](tools/qwen38_monitor.py) | Record Apple Silicon CPU, GPU, and memory usage |
-| [`tools/compare/`](tools/compare/) | Run fixed Qwen3.8 comparison workloads through mlx-lm, oMLX, and llama.cpp |
-| [`tools/target_probe.c`](tools/target_probe.c) | Linux CPU topology, instruction-set, and memory-bandwidth probe, built with `make linux-tools` |
+| [`tools/compare/`](tools/compare/) | Run fixed Qwen3.8 workloads through mlx-lm, oMLX, and llama.cpp for comparison |
+
+See [`tools/README.md`](tools/README.md) for options and configuration.
 
 ## License
 
