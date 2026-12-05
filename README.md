@@ -4,15 +4,13 @@
 
 Each model gets its own hand-written runtime: a fixed graph, memory-mapped weights, and Metal compute kernels shaped for that model on Apple Silicon. You build one binary, point it at the weights, and it runs.
 
-| Model | What it does | Runs on | Interface |
-|---|---|---|---|
-| [Qwen3.8-27B](models/qwen3.8-27b/README.md) | Chat and text generation | M3 Pro, 36 GB | Terminal chat, OpenAI-compatible API |
-| [MiniMax-H3](models/minimax-h3/README.md) | Text or image → video with audio | M3 Pro, 36 GB | CLI, ComfyUI nodes |
-| [Whisper large-v3-turbo](models/whisper-large-v3-turbo/README.md) | Speech → text with word times and speakers | M6, 16 GB | OpenAI-style transcription API |
-| [Qwen3-ASR-1.7B](models/qwen3-asr-1.7b/README.md) | Multilingual speech → text with speakers | M6, 16 GB | OpenAI-style transcription API |
-| [Speaker diarization](models/speaker-diarization-community-1/README.md) | Who spoke when | M6, 16 GB | CLI, built into both speech servers |
-
-The machines listed are the ones each runtime was built and measured on.
+| Model | What it does | Interface |
+|---|---|---|
+| [Qwen3.8-27B](models/qwen3.8-27b/README.md) | Chat and text generation | Terminal chat, OpenAI-compatible API |
+| [MiniMax-H3](models/minimax-h3/README.md) | Text or image → video with audio | CLI, ComfyUI nodes |
+| [Whisper large-v3-turbo](models/whisper-large-v3-turbo/README.md) | Speech → text with word times and speakers | OpenAI-style transcription API |
+| [Qwen3-ASR-1.7B](models/qwen3-asr-1.7b/README.md) | Multilingual speech → text with speakers | OpenAI-style transcription API |
+| [Speaker diarization](models/speaker-diarization-community-1/README.md) | Who spoke when | CLI, built into both speech servers |
 
 ## Set it up with an AI assistant
 
@@ -26,7 +24,7 @@ Set up https://github.com/baryhuang/llm-in-mac on this Mac.
 3. Run `make test` and confirm it passes.
 4. Ask me which model I want: Qwen3.8-27B (chat), MiniMax-H3 (video),
    Whisper large-v3-turbo (transcription), Qwen3-ASR-1.7B (multilingual transcription),
-   or speaker diarization. Warn me if this Mac has less memory than the model's listed machine.
+   or speaker diarization. Warn me if this Mac looks short on memory for that model.
 5. Follow that model's section in README.md and the guide it links to: build the runtime,
    download the pinned weights, and prepare the model images.
 6. Start it, send one test request, and show me the output and the command to run it again.
@@ -159,9 +157,9 @@ The default is a quick 128×128, 22-frame clip at 24 fps. Change it with environ
 
 Generation is fully offline: the command exits rather than download anything. For a graphical workflow, install the [ComfyUI nodes](tools/comfyui/minimax_h3_native/README.md).
 
-## Transcribe speech
+## Label speakers (diarization)
 
-Both speech servers expose the same API and can label speakers. Whisper returns word-level timestamps; Qwen3-ASR is the multilingual option. Run one at a time on a given port.
+Finds who spoke when in a recording. It is a C and Metal port of the `pyannote/speaker-diarization-community-1` pipeline: segmentation, speaker embeddings, and clustering. Use it on its own, or let the speech servers below call it to attach a speaker to every segment.
 
 **1. Build**
 
@@ -171,7 +169,7 @@ make speech speech-tools
 
 **2. Download the speaker model**
 
-Needed for speaker labels, and always needed by Qwen3-ASR. Accept the access conditions for [`pyannote/speaker-diarization-community-1`](https://huggingface.co/pyannote/speaker-diarization-community-1), then:
+Accept the access conditions for [`pyannote/speaker-diarization-community-1`](https://huggingface.co/pyannote/speaker-diarization-community-1), then:
 
 ```sh
 hf download pyannote/speaker-diarization-community-1 \
@@ -183,9 +181,39 @@ cp weights/community1-src/segmentation/pytorch_model.bin weights/community1/segm
 cp weights/community1-src/embedding/pytorch_model.bin    weights/community1/embedding-pytorch_model.bin
 cp weights/community1-src/plda/xvec_transform.npz        weights/community1/plda-xvec_transform.npz
 cp weights/community1-src/plda/plda.npz                  weights/community1/plda-plda.npz
+```
 
+The checkpoints are read as published; there is no conversion step.
+
+**3. Run**
+
+```sh
+build/diarize-community-metal weights/community1 clip.wav
+```
+
+Input is a mono PCM16 16 kHz WAV of up to five minutes. The command prints the speaker intervals as JSON. A five-minute clip takes about 11 seconds on a Mac mini M6.
+
+Full guide, checksums, and licenses: [Speaker diarization (Community-1)](models/speaker-diarization-community-1/README.md).
+
+## Transcribe speech
+
+Both speech servers expose the same API. Whisper returns word-level timestamps; Qwen3-ASR is the multilingual option. Run one at a time on a given port.
+
+**1. Build**
+
+```sh
+make speech speech-tools
+```
+
+**2. Point the server at the speaker model**
+
+Follow [Label speakers](#label-speakers-diarization) to download it, then:
+
+```sh
 export WHISPER_DIARIZATION_MODELS=$PWD/weights/community1
 ```
+
+Whisper needs this only for speaker labels. Qwen3-ASR always needs it, because it transcribes one speaker turn at a time.
 
 **3a. Run Whisper large-v3-turbo**
 
@@ -229,10 +257,9 @@ curl -s http://127.0.0.1:8091/health
 
 ```sh
 build/qwen3-asr-server-metal weights/qwen3-asr --wav clip.wav        # transcript as JSON
-build/diarize-community-metal weights/community1 clip.wav            # speaker intervals only
 ```
 
-Guides: [Whisper](models/whisper-large-v3-turbo/README.md) · [Qwen3-ASR](models/qwen3-asr-1.7b/README.md) · [Diarization](models/speaker-diarization-community-1/README.md)
+Guides: [Whisper](models/whisper-large-v3-turbo/README.md) · [Qwen3-ASR](models/qwen3-asr-1.7b/README.md)
 
 ## Command reference
 
@@ -286,7 +313,7 @@ Makefile                           all builds; outputs go to build/
 | A speech server fails to compile its shaders | Metal 4 needs macOS 26 or later. |
 | `WHISPER_DIARIZATION_MODELS is not set` | Export it to the directory from the speaker-model step. |
 | The transcription API rejects the file | Convert to mono 16 kHz WAV and keep it under five minutes. |
-| The Mac swaps heavily or the process is killed | The model needs more memory than is free. Close other apps, or use a Mac with at least the listed memory. |
+| The Mac swaps heavily or the process is killed | The model needs more memory than is free. Close other apps, or use a Mac with more memory. |
 
 ## License
 
