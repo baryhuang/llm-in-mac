@@ -89,7 +89,36 @@ MINIMAX_H3_M3_E2E_OBJECT := $(BUILD_DIR)/minimax-h3-m3-e2e.o
 MINIMAX_H3_M3_E2E_CLI_OBJECT := $(BUILD_DIR)/minimax-h3-m3-e2e-cli.o
 MINIMAX_H3_M3_E2E := $(BUILD_DIR)/minimax-h3-m3-e2e
 
-.PHONY: all \
+WHISPER_TURBO_GENERIC := models/whisper-large-v3-turbo/targets/generic
+WHISPER_TURBO_SERVER := $(WHISPER_TURBO_GENERIC)/server
+WHISPER_TURBO_M6 := models/whisper-large-v3-turbo/targets/apple-m6
+WHISPER_TURBO_COMPILER := compiler/whisper-large-v3-turbo
+DIARIZATION_GENERIC := models/speaker-diarization-community-1/targets/generic
+DIARIZATION_COMPILER := compiler/speaker-diarization-community-1
+QWEN3_ASR_GENERIC := models/qwen3-asr-1.7b/targets/generic
+QWEN3_ASR_M6 := models/qwen3-asr-1.7b/targets/apple-m6
+SPEECH_BUILD := $(BUILD_DIR)/speech
+SPEECH_INCLUDES := -I$(WHISPER_TURBO_SERVER) -I$(WHISPER_TURBO_GENERIC) \
+	-I$(DIARIZATION_GENERIC) -I$(QWEN3_ASR_GENERIC) -I$(SPEECH_BUILD)
+SPEECH_CFLAGS ?= -O2 -std=c11
+SPEECH_FRAMEWORKS := -framework Metal -framework Foundation -lz -lpthread
+WHISPER_TURBO_SERVER_METAL := $(BUILD_DIR)/whisper-turbo-server-metal
+QWEN3_ASR_SERVER_METAL := $(BUILD_DIR)/qwen3-asr-server-metal
+DIARIZE_COMMUNITY_METAL := $(BUILD_DIR)/diarize-community-metal
+WHISPER_TURBO_IMPORT_GGML := $(BUILD_DIR)/whisper-turbo-import-ggml
+DIARIZATION_INSPECT := $(BUILD_DIR)/diarization-inspect
+WHISPER_TURBO_ALIGNMENT_TEST := $(BUILD_DIR)/whisper-turbo-alignment-test
+WHISPER_TURBO_SEARCH_TEST := $(BUILD_DIR)/whisper-turbo-search-test
+WHISPER_TURBO_HTTP_TEST := $(BUILD_DIR)/whisper-turbo-http-test
+WHISPER_TURBO_HTTP_MODEL_TEST := $(BUILD_DIR)/whisper-turbo-http-model-test
+WHISPER_TURBO_DIARIZED_API_TEST := $(BUILD_DIR)/whisper-turbo-diarized-api-test
+DIARIZATION_PIPELINE_TEST := $(BUILD_DIR)/diarization-pipeline-test
+SPEECH_TESTS := $(WHISPER_TURBO_ALIGNMENT_TEST) $(WHISPER_TURBO_SEARCH_TEST) \
+	$(WHISPER_TURBO_HTTP_TEST) $(WHISPER_TURBO_DIARIZED_API_TEST) \
+	$(DIARIZATION_PIPELINE_TEST)
+
+.PHONY: speech speech-tools \
+	all \
 	clean \
 	minimax-h3-m3-attention-bench \
 	minimax-h3-m3-dense-attention-bench \
@@ -115,7 +144,14 @@ MINIMAX_H3_M3_E2E := $(BUILD_DIR)/minimax-h3-m3-e2e
 	qwen38-mtp-pack
 
 all: qwen38-m3-generate qwen38-m3-chat qwen38-tools qwen38-mtp-pack \
-	minimax-h3-m3-e2e minimax-h3-tools
+	minimax-h3-m3-e2e minimax-h3-tools \
+	speech speech-tools
+
+speech: $(WHISPER_TURBO_SERVER_METAL) $(QWEN3_ASR_SERVER_METAL) \
+	$(DIARIZE_COMMUNITY_METAL)
+
+speech-tools: $(WHISPER_TURBO_IMPORT_GGML) $(DIARIZATION_INSPECT) \
+	$(WHISPER_TURBO_HTTP_MODEL_TEST)
 
 qwen38-m3-bench: $(QWEN38_M3_BENCH) $(QWEN38_M3_METALLIB)
 	$(QWEN38_M3_BENCH) $(QWEN38_M3_METALLIB)
@@ -189,7 +225,7 @@ qwen38-tools: $(QWEN38_SAFETENSORS_INSPECT) $(QWEN38_M3_PACK) \
 	$(QWEN38_M3_OMLX_EXPORT) $(QWEN38_TOKENIZER_PACK) \
 	$(QWEN38_TOKENIZER_CLI)
 
-test: \
+test: $(SPEECH_TESTS) \
 	$(QWEN38_SAFETENSORS_TEST) $(QWEN38_SHA256_TEST) \
 	$(QWEN38_SAMPLER_TEST) $(MINIMAX_H3_TEST) $(MINIMAX_H3_M3_AOT_TEST) \
 	$(MINIMAX_H3_M3_TREE_TEST) $(MINIMAX_H3_M3_CACHE_TEST) \
@@ -203,6 +239,11 @@ test: \
 	$(MINIMAX_H3_M3_CACHE_TEST)
 	$(MINIMAX_H3_M3_SPARSE_TEST)
 	$(MINIMAX_H3_M3_SELECTOR_TEST)
+	$(WHISPER_TURBO_ALIGNMENT_TEST)
+	$(WHISPER_TURBO_SEARCH_TEST)
+	$(WHISPER_TURBO_HTTP_TEST)
+	$(WHISPER_TURBO_DIARIZED_API_TEST)
+	$(DIARIZATION_PIPELINE_TEST)
 
 $(MINIMAX_H3_TEST): tests/minimax_h3_test.c \
 	$(MINIMAX_H3_GENERIC)/minimax_h3.c $(MINIMAX_H3_GENERIC)/minimax_h3.h
@@ -719,6 +760,142 @@ $(QWEN38_TOKENIZER_PACK): $(QWEN38_COMPILER)/qwen38_tokenizer_pack.c \
 		$(QWEN38_COMPILER)/qwen38_tokenizer_pack.c $(QWEN38_IMPORT)/qwen38_sha256.c \
 		-o $@
 
+# ---- Speech: Whisper large-v3-turbo, Qwen3-ASR-1.7B and Community-1 diarization (Metal 4)
+# The Metal shaders are embedded as source and compiled at run time, so these
+# targets need only the command line tools, not the offline Metal compiler.
+
+WHISPER_TURBO_HEADERS := $(wildcard $(WHISPER_TURBO_GENERIC)/*.h) \
+	$(wildcard $(WHISPER_TURBO_SERVER)/*.h)
+DIARIZATION_HEADERS := $(wildcard $(DIARIZATION_GENERIC)/*.h)
+SPEECH_HEADERS := $(WHISPER_TURBO_HEADERS) $(DIARIZATION_HEADERS) \
+	$(QWEN3_ASR_GENERIC)/qwen3_asr.h
+DIARIZATION_OBJECTS := $(addprefix $(SPEECH_BUILD)/diarization-, \
+	checkpoint.o cluster.o audio.o pipeline.o)
+WHISPER_TURBO_CORE_OBJECTS := $(SPEECH_BUILD)/whisper-turbo-image.o \
+	$(SPEECH_BUILD)/whisper-turbo-frontend.o \
+	$(SPEECH_BUILD)/whisper-turbo-encoder.o
+WHISPER_TURBO_SERVER_OBJECTS := $(addprefix $(SPEECH_BUILD)/whisper-turbo-server-, \
+	main.o api.o http.o response.o reference.o inference.o search.o \
+	diarized.o alignment.o)
+WHISPER_TURBO_METAL_OBJECT := $(SPEECH_BUILD)/whisper-turbo-metal.o
+SPEECH_ENGINE_OBJECTS := $(WHISPER_TURBO_CORE_OBJECTS) $(DIARIZATION_OBJECTS) \
+	$(WHISPER_TURBO_METAL_OBJECT)
+
+$(SPEECH_BUILD):
+	mkdir -p $@
+
+$(SPEECH_BUILD)/whisper_turbo_kernels_src.h: \
+	$(WHISPER_TURBO_M6)/whisper_turbo_kernels.metal | $(SPEECH_BUILD)
+	cd $(WHISPER_TURBO_M6) && xxd -i whisper_turbo_kernels.metal > $(CURDIR)/$@
+
+$(SPEECH_BUILD)/qwen3_kernels_src.h: \
+	$(QWEN3_ASR_M6)/qwen3_kernels.metal | $(SPEECH_BUILD)
+	cd $(QWEN3_ASR_M6) && xxd -i qwen3_kernels.metal > $(CURDIR)/$@
+
+# The encoder and decoder run in the Metal backend. The portable encoder is
+# compiled only for the helpers it shares, with its entry points renamed.
+$(SPEECH_BUILD)/whisper-turbo-image.o: $(WHISPER_TURBO_GENERIC)/whisper_turbo_image.c \
+	$(SPEECH_HEADERS) | $(SPEECH_BUILD)
+	$(CC) $(CPPFLAGS) $(SPEECH_CFLAGS) $(SPEECH_INCLUDES) \
+		-Dcllm_whisper_turbo_encode_mel=cpu_unused_encode_mel \
+		-Dcllm_whisper_turbo_encode_mel_cancel=cpu_unused_encode_mel_cancel \
+		-c $< -o $@
+
+$(SPEECH_BUILD)/whisper-turbo-%.o: $(WHISPER_TURBO_GENERIC)/whisper_turbo_%.c \
+	$(SPEECH_HEADERS) | $(SPEECH_BUILD)
+	$(CC) $(CPPFLAGS) $(SPEECH_CFLAGS) $(SPEECH_INCLUDES) -c $< -o $@
+
+$(SPEECH_BUILD)/whisper-turbo-server-%.o: $(WHISPER_TURBO_SERVER)/%.c \
+	$(SPEECH_HEADERS) | $(SPEECH_BUILD)
+	$(CC) $(CPPFLAGS) $(SPEECH_CFLAGS) $(SPEECH_INCLUDES) -c $< -o $@
+
+$(SPEECH_BUILD)/diarization-%.o: $(DIARIZATION_GENERIC)/%.c \
+	$(DIARIZATION_HEADERS) | $(SPEECH_BUILD)
+	$(CC) $(CPPFLAGS) $(SPEECH_CFLAGS) $(SPEECH_INCLUDES) -c $< -o $@
+
+$(WHISPER_TURBO_METAL_OBJECT): $(WHISPER_TURBO_M6)/whisper_turbo_metal.m \
+	$(SPEECH_BUILD)/whisper_turbo_kernels_src.h $(SPEECH_HEADERS)
+	$(CC) $(CPPFLAGS) -O2 -fobjc-arc $(SPEECH_INCLUDES) -c $< -o $@
+
+$(SPEECH_BUILD)/qwen3-asr-metal.o: $(QWEN3_ASR_M6)/qwen3_asr_metal.m \
+	$(SPEECH_BUILD)/qwen3_kernels_src.h $(SPEECH_HEADERS)
+	$(CC) $(CPPFLAGS) -O2 -fobjc-arc $(SPEECH_INCLUDES) -c $< -o $@
+
+$(SPEECH_BUILD)/qwen3-asr-tokenizer.o: $(QWEN3_ASR_GENERIC)/tokenizer.c \
+	$(QWEN3_ASR_GENERIC)/qwen3_asr.h | $(SPEECH_BUILD)
+	$(CC) $(CPPFLAGS) $(SPEECH_CFLAGS) $(SPEECH_INCLUDES) -c $< -o $@
+
+$(SPEECH_BUILD)/qwen3-asr-server.o: $(QWEN3_ASR_GENERIC)/server.c \
+	$(SPEECH_HEADERS) | $(SPEECH_BUILD)
+	$(CC) $(CPPFLAGS) -O2 -std=gnu11 $(SPEECH_INCLUDES) -c $< -o $@
+
+$(WHISPER_TURBO_SERVER_METAL): $(WHISPER_TURBO_SERVER_OBJECTS) \
+	$(SPEECH_ENGINE_OBJECTS)
+	$(CC) $^ -o $@ $(LDFLAGS) $(SPEECH_FRAMEWORKS)
+
+$(QWEN3_ASR_SERVER_METAL): $(SPEECH_BUILD)/qwen3-asr-server.o \
+	$(SPEECH_BUILD)/qwen3-asr-tokenizer.o $(SPEECH_BUILD)/qwen3-asr-metal.o \
+	$(SPEECH_ENGINE_OBJECTS)
+	$(CC) $^ -o $@ $(LDFLAGS) $(SPEECH_FRAMEWORKS)
+
+$(DIARIZE_COMMUNITY_METAL): $(SPEECH_BUILD)/diarization-main.o \
+	$(SPEECH_ENGINE_OBJECTS)
+	$(CC) $^ -o $@ $(LDFLAGS) $(SPEECH_FRAMEWORKS)
+
+$(WHISPER_TURBO_IMPORT_GGML): $(WHISPER_TURBO_COMPILER)/whisper_turbo_import_ggml.c \
+	$(WHISPER_TURBO_GENERIC)/whisper_turbo_image.c \
+	$(WHISPER_TURBO_GENERIC)/whisper_turbo_encoder.c \
+	$(WHISPER_TURBO_GENERIC)/whisper_turbo_frontend.c $(WHISPER_TURBO_HEADERS)
+	mkdir -p $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -I$(WHISPER_TURBO_GENERIC) $(filter %.c,$^) \
+		-o $@ $(LDFLAGS) -lm
+
+$(DIARIZATION_INSPECT): $(DIARIZATION_COMPILER)/diarization_inspect.c \
+	$(DIARIZATION_GENERIC)/checkpoint.c $(DIARIZATION_HEADERS)
+	mkdir -p $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -I$(DIARIZATION_GENERIC) $(filter %.c,$^) \
+		-o $@ $(LDFLAGS) -lz
+
+$(WHISPER_TURBO_ALIGNMENT_TEST): tests/whisper_turbo_alignment_test.c \
+	$(WHISPER_TURBO_SERVER)/alignment.c $(WHISPER_TURBO_SERVER)/api.c \
+	$(WHISPER_TURBO_SERVER)/response.c $(SPEECH_HEADERS)
+	mkdir -p $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -I$(WHISPER_TURBO_SERVER) -I$(DIARIZATION_GENERIC) \
+		$(filter %.c,$^) -o $@ $(LDFLAGS) -lm
+
+$(WHISPER_TURBO_SEARCH_TEST): tests/whisper_turbo_search_test.c \
+	$(WHISPER_TURBO_SERVER)/search.c $(WHISPER_TURBO_SERVER)/search.h
+	mkdir -p $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -I$(WHISPER_TURBO_SERVER) $(filter %.c,$^) \
+		-o $@ $(LDFLAGS) -lm
+
+$(WHISPER_TURBO_HTTP_TEST): tests/whisper_turbo_http_test.c \
+	$(WHISPER_TURBO_SERVER)/api.c $(WHISPER_TURBO_SERVER)/http.c \
+	$(WHISPER_TURBO_SERVER)/response.c $(WHISPER_TURBO_SERVER)/reference.c \
+	$(SPEECH_HEADERS)
+	mkdir -p $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -I$(WHISPER_TURBO_SERVER) -I$(DIARIZATION_GENERIC) \
+		$(filter %.c,$^) -o $@ $(LDFLAGS) -pthread -lm
+
+$(WHISPER_TURBO_HTTP_MODEL_TEST): tests/whisper_turbo_http_model_test.c \
+	$(WHISPER_TURBO_SERVER)/api.c $(SPEECH_HEADERS)
+	mkdir -p $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -I$(WHISPER_TURBO_SERVER) -I$(DIARIZATION_GENERIC) \
+		$(filter %.c,$^) -o $@ $(LDFLAGS)
+
+$(WHISPER_TURBO_DIARIZED_API_TEST): tests/whisper_turbo_diarized_api_test.c \
+	$(WHISPER_TURBO_SERVER)/api.c $(WHISPER_TURBO_SERVER)/response.c \
+	$(WHISPER_TURBO_SERVER)/reference.c $(SPEECH_HEADERS)
+	mkdir -p $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -I$(WHISPER_TURBO_SERVER) -I$(DIARIZATION_GENERIC) \
+		$(filter %.c,$^) -o $@ $(LDFLAGS) -lm
+
+$(DIARIZATION_PIPELINE_TEST): tests/diarization_pipeline_test.c \
+	$(DIARIZATION_GENERIC)/pipeline.c $(DIARIZATION_HEADERS)
+	mkdir -p $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -I$(DIARIZATION_GENERIC) $(filter %.c,$^) \
+		-o $@ $(LDFLAGS) -lm
+
 clean:
 	rm -f \
 		$(QWEN38_M3_AIR) \
@@ -760,3 +937,8 @@ clean:
 		$(MINIMAX_H3_TOKENIZER_PACK) $(MINIMAX_H3_TOKENIZER_OBJECT) \
 		$(MINIMAX_H3_TOKENIZER_CLI_OBJECT) $(MINIMAX_H3_TOKENIZER_CLI) \
 		$(MINIMAX_H3_TOKENIZER_IMAGE)
+	rm -rf $(SPEECH_BUILD)
+	rm -f $(WHISPER_TURBO_SERVER_METAL) $(QWEN3_ASR_SERVER_METAL) \
+		$(DIARIZE_COMMUNITY_METAL) $(WHISPER_TURBO_IMPORT_GGML) \
+		$(DIARIZATION_INSPECT) $(SPEECH_TESTS) \
+		$(WHISPER_TURBO_HTTP_MODEL_TEST)

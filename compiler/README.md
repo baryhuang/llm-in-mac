@@ -18,6 +18,15 @@
 
 The public compile procedure and pinned hashes are in the [target guide](../models/qwen3.8-27b/targets/apple-m3-pro/README.md).
 
+## Speech models
+
+| Entry | Output / responsibility |
+|---|---|
+| [`whisper-large-v3-turbo/whisper_turbo_import_ggml.c`](whisper-large-v3-turbo/whisper_turbo_import_ggml.c) | Converts the published GGML large-v3-turbo model to the `WHTRBO01` INT8 runtime image |
+| [`speaker-diarization-community-1/diarization_inspect.c`](speaker-diarization-community-1/diarization_inspect.c) | Lists the tensors of a Community-1 checkpoint |
+
+Qwen3-ASR-1.7B reads its MLX checkpoint as stored and needs no packing step. Build both tools with `make speech-tools`.
+
 ## MiniMax-H3 / Apple M3 Pro
 
 [`minimax-h3/apple-m3-pro/`](minimax-h3/apple-m3-pro/) contains the remote safetensors reader, Q4 layer packer and inspectors, and the Metal pipeline-archive builder. See its [README](minimax-h3/apple-m3-pro/README.md) and the [target guide](../models/minimax-h3/targets/apple-m3-pro/README.md).

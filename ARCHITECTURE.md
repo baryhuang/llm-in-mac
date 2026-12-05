@@ -1,7 +1,8 @@
 # Compiler and Runtime Architecture
 
 Status: the repository contains measured Apple Silicon C/Metal implementations
-of Qwen3.8-27B and MiniMax-H3. MiniMax-H3 has portable C planners and a
+of Qwen3.8-27B, MiniMax-H3, Whisper large-v3-turbo, Qwen3-ASR-1.7B and the
+Community-1 speaker diarization. MiniMax-H3 has portable C planners and a
 real-weight Apple M3 Pro runtime through tokenizer, 50-layer conditioner, H3,
 both VAEs and mux. Its corrected 864×480×124 Turbo-4 functional and visual
 smoke gates pass; official full-precision parity and the speed target remain
@@ -192,3 +193,6 @@ Current model records:
 |---|---|
 | [Qwen3.8-27B](models/qwen3.8-27b/) | [Apple M3 Pro](models/qwen3.8-27b/targets/apple-m3-pro/) |
 | [MiniMax-H3](models/minimax-h3/) | [Apple M3 Pro](models/minimax-h3/targets/apple-m3-pro/); corrected 864×480×124 N-to-N smoke gate passed, speed and official-parity gates open |
+| [Whisper large-v3-turbo](models/whisper-large-v3-turbo/) | [Apple M6](models/whisper-large-v3-turbo/targets/apple-m6/) |
+| [Qwen3-ASR-1.7B](models/qwen3-asr-1.7b/) | [Apple M6](models/qwen3-asr-1.7b/targets/apple-m6/) |
+| [Speaker diarization (Community-1)](models/speaker-diarization-community-1/) | Apple M6, in the shared speech Metal backend |
