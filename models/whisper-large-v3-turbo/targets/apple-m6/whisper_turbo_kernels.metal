@@ -23,6 +23,30 @@ kernel void gemm_nt(device half *A [[buffer(0)]], device half *B [[buffer(1)]], 
   op.run(ta, tb, tc);
 }
 
+// gemm_nt with other tile shapes, for the diarization ResNet (chosen by N in conv2: 2026-12-04 on the M5 Max,
+// 64x32 reached 8-22 TFLOPS on these shapes, 128x64 33-40)
+#define GEMM_NT_TILE(NAME, TM, TN, SG) \
+kernel void NAME(device half *A [[buffer(0)]], device half *B [[buffer(1)]], device float *C [[buffer(2)]], \
+                 constant GemmArgs &g [[buffer(3)]], uint3 tg [[threadgroup_position_in_grid]]) { \
+  tensor<device half, dextents<int32_t, 2>, tensor_inline> a(A, dextents<int32_t, 2>(g.k, g.m)); \
+  tensor<device half, dextents<int32_t, 2>, tensor_inline> b(B, dextents<int32_t, 2>(g.k, g.n)); \
+  tensor<device float, dextents<int32_t, 2>, tensor_inline> c(C, dextents<int32_t, 2>(g.n, g.m)); \
+  constexpr auto d = matmul2d_descriptor(TM, TN, static_cast<int>(dynamic_extent), false, true, false); \
+  matmul2d<d, execution_simdgroups<SG>> op; \
+  auto ta = a.slice(0, tg.y * TM); auto tb = b.slice(0, tg.x * TN); auto tc = c.slice(tg.x * TN, tg.y * TM); \
+  op.run(ta, tb, tc); }
+GEMM_NT_TILE(gemm_nt_128x32, 128, 32, 4)
+GEMM_NT_TILE(gemm_nt_64x32s2, 64, 32, 2)
+GEMM_NT_TILE(gemm_nt_128x64, 128, 64, 4)
+// smaller tiles: 32x32 on one simdgroup is the best on an M1 Max (2026-12-05), where the large tiles above lose;
+// conv2 picks it there, DIAR_GEMM_TILE=TMxTNsSG picks any
+GEMM_NT_TILE(gemm_nt_16x16s1, 16, 16, 1)
+GEMM_NT_TILE(gemm_nt_32x16s1, 32, 16, 1)
+GEMM_NT_TILE(gemm_nt_32x32s1, 32, 32, 1)
+GEMM_NT_TILE(gemm_nt_32x32s4, 32, 32, 4)
+GEMM_NT_TILE(gemm_nt_64x16s2, 64, 16, 2)
+GEMM_NT_TILE(gemm_nt_64x32s4, 64, 32, 4)
+
 // C[z][m][n] = A[z][m][k] . B[z][k][n]  (both row-major), half in, float out
 kernel void gemm_nn(device half *A [[buffer(0)]], device half *B [[buffer(1)]], device float *C [[buffer(2)]],
                     constant GemmArgs &g [[buffer(3)]], uint3 tg [[threadgroup_position_in_grid]]) {
@@ -276,34 +300,47 @@ inline float sig(float x) { return x >= 0.f ? 1.f / (1.f + exp(-x)) : exp(x) / (
 // tanh saturates to +-1 in FP32 past |x| = 9; Metal's tanh returns NaN for large |x| (the LSTM cell state grows)
 inline float stanh(float x) { return tanh(clamp(x, -15.f, 15.f)); }
 
-struct ConvPoolArgs { int ci, co, ks, st, absolute, nt; };
+struct ConvPoolArgs { int ci, co, ks, st, absolute, nt; long xs, ys; };   // xs, ys: per-window strides
 
-// y[i][o] = max_p act(dot(x[(3i+p)*stride .. +kernel][ci], w[o]) + b[o])
-kernel void conv1_pool(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]],
-                       device const float *b [[buffer(2)]], device float *y [[buffer(3)]],
-                       constant ConvPoolArgs &a [[buffer(4)]], uint idx [[thread_position_in_grid]]) {
-  if (idx >= uint(a.nt * a.co)) return;
-  const int i = idx / a.co, o = idx % a.co;
-  device const float *wo = w + (ulong)o * a.ci * a.ks;
-  float best = -INFINITY;
+// y[i][o] = max_p act(dot(x[(3i+p)*stride .. +kernel][ci], w[o]) + b[o]), register-blocked: one thread per pooled
+// output position computes 8 channels from each input load; the 8 filters are staged in threadgroup memory (at most
+// 8 x 80 x 5 or 8 x 251 floats). Each output sums in the CPU's order (bias or 0, then c, then k). Grid (ceil(nt/256), ceil(co/8), windows), 256 threads.
+kernel void conv1_pool8(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]],
+                        device const float *b [[buffer(2)]], device float *y [[buffer(3)]],
+                        constant ConvPoolArgs &a [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]],
+                        uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup float ws[8 * 400];
+  x += tg.z * a.xs; y += tg.z * a.ys;
+  const int o0 = tg.y * 8, nc = min(8, a.co - o0), K = a.ci * a.ks;
+  for (int e = tid; e < nc * K; e += 256) ws[e] = w[(ulong)o0 * K + e];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const int i = tg.x * 256 + tid;
+  if (i >= a.nt) return;
+  float best[8];
+  for (int j = 0; j < 8; ++j) best[j] = -INFINITY;
   for (int p = 0; p < 3; ++p) {
     const int base = (i * 3 + p) * a.st;
-    float z = a.absolute ? 0.f : b[o];
+    float z[8];
+    for (int j = 0; j < 8; ++j) z[j] = a.absolute ? 0.f : (j < nc ? b[o0 + j] : 0.f);
     for (int c = 0; c < a.ci; ++c)
-      for (int k = 0; k < a.ks; ++k) z += x[(ulong)(base + k) * a.ci + c] * wo[c * a.ks + k];
-    if (a.absolute) z = fabs(z);
-    best = max(best, z);
+      for (int k = 0; k < a.ks; ++k) {
+        const float xv = x[(ulong)(base + k) * a.ci + c];
+        const int e = c * a.ks + k;
+        for (int j = 0; j < 8; ++j) z[j] += xv * ws[j * K + e];
+      }
+    for (int j = 0; j < 8; ++j) best[j] = max(best[j], a.absolute ? fabs(z[j]) : z[j]);
   }
-  y[idx] = best;
+  for (int j = 0; j < nc; ++j) y[(ulong)i * a.co + o0 + j] = best[j];
 }
 
-// per-channel instance norm over time of x [t][c] + affine + leaky; one threadgroup (256) per channel
+// per-channel instance norm over time of x [w][t][c] + affine + leaky; one threadgroup (256) per channel and window
 kernel void inst_norm(device float *x [[buffer(0)]], device const float *g [[buffer(1)]],
                       device const float *b [[buffer(2)]], constant uint2 &tc [[buffer(3)]],
-                      uint ch [[threadgroup_position_in_grid]], uint t [[thread_position_in_threadgroup]],
+                      uint2 tgp [[threadgroup_position_in_grid]], uint2 t2 [[thread_position_in_threadgroup]],
                       uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
   threadgroup float red[8];
-  const uint T = tc.x, C = tc.y;
+  const uint T = tc.x, C = tc.y, ch = tgp.x, t = t2.x;
+  x += (ulong)tgp.y * T * C;
   float s = 0.f;
   for (uint i = t; i < T; i += 256) s += x[(ulong)i * C + ch];
   s = simd_sum(s);
@@ -324,22 +361,26 @@ kernel void inst_norm(device float *x [[buffer(0)]], device const float *g [[buf
   for (uint i = t; i < T; i += 256) x[(ulong)i * C + ch] = leaky((x[(ulong)i * C + ch] - mean) * scale + b[ch]);
 }
 
-// Both LSTM directions: threadgroup 0 forward, 1 reverse, 512 threads (one gate each). gates [2][t][512] = x.W_ih^T;
-// whT [2][128][512] half = W_hh transposed. Gate order i, f, g, o.
+// Both LSTM directions of every window: threadgroup (dir, window), 512 threads (one gate each).
+// gates [2][nw][t][512] = x.W_ih^T; y [nw][t][256]; whT [2][128][512] half = W_hh transposed. Gate order i, f, g, o.
 kernel void lstm2(device const float *gates [[buffer(0)]], device const half *whT [[buffer(1)]],
                   device const float *bias [[buffer(2)]], device float *y [[buffer(3)]],
-                  constant uint &T [[buffer(4)]], uint rev [[threadgroup_position_in_grid]],
-                  uint j [[thread_position_in_threadgroup]]) {
+                  constant uint2 &tn [[buffer(4)]], uint2 tgp [[threadgroup_position_in_grid]],
+                  uint2 j2 [[thread_position_in_threadgroup]]) {
   threadgroup float h[128], cell[128], g[512];
+  const uint T = tn.x, rev = tgp.x, j = j2.x;
   if (j < 128) { h[j] = 0.f; cell[j] = 0.f; }
   const float bj = bias[rev * 512 + j];
-  device const float *gin = gates + (ulong)rev * T * 512;
+  device const float *gin = gates + ((ulong)rev * tn.y + tgp.y) * T * 512;
+  y += (ulong)tgp.y * T * 256;
   device const half *w = whT + (ulong)rev * 128 * 512;
+  half wr[128];   // this gate's column of W_hh, kept in registers for all T steps
+  for (int k = 0; k < 128; ++k) wr[k] = w[k * 512 + j];
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint step = 0; step < T; ++step) {
     const uint at = rev ? T - 1 - step : step;
     float z = gin[(ulong)at * 512 + j] + bj;
-    for (int k = 0; k < 128; ++k) z += h[k] * float(w[k * 512 + j]);
+    for (int k = 0; k < 128; ++k) z += h[k] * float(wr[k]);
     g[j] = z;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (j < 128) {
@@ -352,17 +393,81 @@ kernel void lstm2(device const float *gates [[buffer(0)]], device const half *wh
   }
 }
 
-struct Im2colArgs { int h, t, ci, ks, st, oh, ot; };
+struct Im2colArgs { int h, t, ci, ks, st, oh, ot; };   // grid y = window: x [w][h][t][ci] -> cols [w][oh*ot][K]
 
 // 2-D im2col, x [h][t][ci] -> cols [oh*ot][ci*k*k] half, order c, a, b (weight [co][ci][k][k])
 kernel void im2col2d(device const float *x [[buffer(0)]], device half *cols [[buffer(1)]],
-                     constant Im2colArgs &a [[buffer(2)]], uint idx [[thread_position_in_grid]]) {
-  const int K = a.ci * a.ks * a.ks, pad = a.ks / 2;
-  if (idx >= uint(a.oh * a.ot * K)) return;
-  const int row = idx / K, r = idx % K, c = r / (a.ks * a.ks), ab = r % (a.ks * a.ks);
-  const int f = row / a.ot, tm = row % a.ot, fh = f * a.st + ab / a.ks - pad, tt = tm * a.st + ab % a.ks - pad;
-  cols[idx] = half(fh >= 0 && fh < a.h && tt >= 0 && tt < a.t ? x[((ulong)fh * a.t + tt) * a.ci + c] : 0.f);
+                     constant Im2colArgs &a [[buffer(2)]], device const float *fold [[buffer(3)]],
+                     constant uint &mode [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
+  // mode: the input's pending batch norm (0 none, 1 bn, 2 bn + relu), as the bn kernel computes it
+  // one thread per (output row, input channel): its k*k taps, contiguous in cols; neighbouring threads read
+  // neighbouring channels of x
+  const int kk = a.ks * a.ks, K = a.ci * kk, pad = a.ks / 2;
+  const uint idx = gid.x;
+  if (idx >= uint(a.oh * a.ot * a.ci)) return;
+  x += (ulong)gid.y * a.h * a.t * a.ci; cols += (ulong)gid.y * a.oh * a.ot * K;
+  const int row = idx / a.ci, c = idx % a.ci, f = row / a.ot, tm = row % a.ot;
+  device half *o = cols + (ulong)row * K + c * kk;
+  const float fs = fold[c], fb = fold[256 + c];
+  for (int ab = 0; ab < kk; ++ab) {
+    const int fh = f * a.st + ab / a.ks - pad, tt = tm * a.st + ab % a.ks - pad;
+    float v = 0.f;
+    if (fh >= 0 && fh < a.h && tt >= 0 && tt < a.t) {
+      v = x[((ulong)fh * a.t + tt) * a.ci + c];
+      if (mode) { const float zz = v * fs + fb; v = mode == 2 ? max(zz, 0.f) : zz; }
+    }
+    o[ab] = half(v);
+  }
 }
+
+// Implicit-GEMM 3x3 conv (K = ci*9): each threadgroup builds its TM output rows' im2col tile, KC columns at a time,
+// in threadgroup memory (im2col2d's values and order) and accumulates it into C with matmul2d, so the cols matrix
+// (46 MB a window at stage 0) never goes to memory. Grid (co / TN, ceil(rows / TM), window), SG simdgroups.
+template <int TM, int TN, int SG, int KC>
+inline void conv3_tg(device const float *x, device half *W, device float *C, constant Im2colArgs &a,
+                     device const float *fold, uint2 mc, uint3 tg, uint lid, threadgroup half *t) {
+  const uint mode = mc.x; const int co = int(mc.y);
+  const int kk = a.ks * a.ks, K = a.ci * kk, pad = a.ks / 2, rows = a.oh * a.ot, r0 = tg.y * TM;
+  x += (ulong)tg.z * a.h * a.t * a.ci;
+  tensor<device half, dextents<int32_t, 2>, tensor_inline> b(W, dextents<int32_t, 2>(K, co));
+  tensor<device float, dextents<int32_t, 2>, tensor_inline> c(C + (ulong)tg.z * rows * co, dextents<int32_t, 2>(co, rows));
+  auto tc = c.slice(tg.x * TN, r0);
+  for (int k0 = 0; k0 < K; k0 += KC) {
+    if (k0) threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = lid; i < uint(TM * KC); i += SG * 32) {
+      const int lr = i / KC, kq = k0 + int(i % KC), cch = kq / kk, ab = kq % kk, row = r0 + lr;
+      const int f = row / a.ot, tm = row % a.ot;
+      const int fh = f * a.st + ab / a.ks - pad, tt = tm * a.st + ab % a.ks - pad;
+      float v = 0.f;
+      if (row < rows && fh >= 0 && fh < a.h && tt >= 0 && tt < a.t) {
+        v = x[((ulong)fh * a.t + tt) * a.ci + cch];
+        if (mode) { const float zz = v * fold[cch] + fold[256 + cch]; v = mode == 2 ? max(zz, 0.f) : zz; }
+      }
+      t[i] = half(v);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> ta(t, dextents<int32_t, 2>(KC, TM));
+    auto tb = b.slice(k0, tg.x * TN);
+    if (k0 == 0) {
+      constexpr auto d = matmul2d_descriptor(TM, TN, KC, false, true, false);
+      matmul2d<d, execution_simdgroups<SG>> op; op.run(ta, tb, tc);
+    } else {
+      constexpr auto d = matmul2d_descriptor(TM, TN, KC, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+      matmul2d<d, execution_simdgroups<SG>> op; op.run(ta, tb, tc);
+    }
+  }
+}
+#define CONV3_TG(NAME, TM, TN, SG, KC) \
+kernel void NAME(device const float *x [[buffer(0)]], device half *W [[buffer(1)]], device float *C [[buffer(2)]], \
+                 constant Im2colArgs &a [[buffer(3)]], device const float *fold [[buffer(4)]], constant uint2 &mc [[buffer(5)]], \
+                 uint3 tg [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]]) { \
+  threadgroup half t[TM * KC]; conv3_tg<TM, TN, SG, KC>(x, W, C, a, fold, mc, tg, lid, t); }
+// measured on the M5 Max, 2026-12-04 (busiest clip, 291 windows): stage 0 (co 32) 2.17 -> 1.90 s with 64 x 32 tiles
+// and K in chunks of 32, stage 1 (co 64) -> 1.83 s with 64 x 64 and 64; stages 2-3 were slower every way (the fill
+// is repeated per K chunk and matmul2d is inefficient on short chunks), so they keep im2col + GEMM. Each output
+// is identical to im2col + gemm_nt: matmul2d gives the same result whatever the tile and K chunking.
+CONV3_TG(conv3_64_32_32, 64, 32, 2, 32)
+CONV3_TG(conv3_64_64_64, 64, 64, 2, 64)
 
 // folded batch norm (+relu) on y [rows][co]: fold[0..255] scale, fold[256..511] offset
 kernel void bn(device float *y [[buffer(0)]], device const float *fold [[buffer(1)]], constant uint3 &p [[buffer(2)]],
@@ -374,9 +479,13 @@ kernel void bn(device float *y [[buffer(0)]], device const float *fold [[buffer(
   y[i] = relu ? max(z, 0.f) : z;
 }
 
-kernel void add_relu(device float *z [[buffer(0)]], device const float *skip [[buffer(1)]], constant uint &n [[buffer(2)]],
-                     uint i [[thread_position_in_grid]]) {
-  if (i < n) z[i] = max(0.f, z[i] + skip[i]);
+// z[i] = max(0, bn(z[i]) + skip[i]): the residual add, with the second conv's deferred batch norm (fold, as the bn kernel)
+kernel void add_bn_relu(device float *z [[buffer(0)]], device const float *skip [[buffer(1)]], device const float *fold [[buffer(2)]],
+                        constant uint2 &nc [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+  if (i >= nc.x) return;
+  const uint c = i % nc.y;
+  const float zz = z[i] * fold[c] + fold[256 + c];
+  z[i] = max(0.f, zz + skip[i]);
 }
 
 // y[i] = leaky?(y[i] + b[i % cols])

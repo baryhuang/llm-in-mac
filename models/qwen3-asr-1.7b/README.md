@@ -6,7 +6,7 @@ Multilingual speech-to-text with speaker labels, on the GPU of an Apple Silicon 
 
 | Property | Value |
 |---|---|
-| Machine | Mac mini, Apple M6, 16 GB unified memory |
+| Machine | Written on a Mac mini (Apple M6, 16 GB); measured on a Mac Studio M5 Max and a Mac Studio M1 Max too, see [Measured on three Macs](#measured-on-three-macs) |
 | Operating system | macOS 26 or later (Metal 4) |
 | Weights | `mlx-community/Qwen3-ASR-1.7B-8bit`, read as stored |
 | Toolchain | Xcode command line tools; the shaders are compiled at run time |
@@ -24,7 +24,7 @@ Multilingual speech-to-text with speaker labels, on the GPU of an Apple Silicon 
 | Piece | How |
 |---|---|
 | Audio tower and prompt prefill | GEMMs on the GPU's neural accelerators through the Metal 4 tensor op `matmul2d` (FP16 in, FP32 out); the 8-bit decoder weights are dequantized to FP16 once per batch of up to 8 turns |
-| Decoding | An 8-bit matrix-vector kernel: one simdgroup per row, 16 weights per lane per step, every row read once for all turns of the batch (73 GB/s for one turn, 68 GB/s for eight) |
+| Decoding | An 8-bit matrix-vector kernel: each simdgroup handles two rows (`qmv2`), 16 weights per lane per step, every row read once for all turns of the batch, so each activation is read once per pair of rows |
 | Everything else | Plain Metal kernels: LayerNorm/RMSNorm, NHWC im2col, windowed and cached attention, q/k norm with RoPE, SwiGLU, argmax |
 
 | Path | Contents |
@@ -79,7 +79,22 @@ WHISPER_DIARIZATION_MODELS=/path/to/community1 \
 | `QWEN_JOIN_GAP_S` | `1.5` | Largest gap joined within one speaker turn |
 | `QWEN_MAX_TURN_S` | `30` | Longest turn sent to the model |
 
-Uploads are read concurrently; transcription runs one clip at a time.
+Uploads are read concurrently; transcription runs one clip at a time. To use more of a large GPU, run several servers on different ports (see below).
+
+### Per-machine settings
+
+The defaults are chosen by the GPU's name; every setting gives the same transcript.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `Q3_GEMM_TILE=TMxTNsSG` | `64x32s4`; `32x16s1` on an M1 | `matmul2d` tile of the audio tower and prefill GEMMs. On an M1 Max the small tile reaches 6.5 TFLOPS instead of 5.3 |
+| `Q3_QMV_ROWS` | `2` | Rows per simdgroup in the 8-bit decode kernel; 2 is fastest on the M5 Max, M6 and M1 Max |
+| `DIAR_SEG_BATCH`, `DIAR_EMB_BATCH` | `64`, `8` | Diarization windows segmented / embedded per GPU batch |
+| `DIAR_IMPLICIT`, `DIAR_NO_IMPLICIT` | implicit GEMM on, off on an M1 | ResNet stages 0–1 as an implicit GEMM instead of im2col + GEMM |
+| `DIAR_GEMM_TILE=TMxTNsSG` | by output width; `32x32s1` on an M1 | Tile of the diarization ResNet GEMMs |
+| `Q3_PROFILE`, `DIAR_PROFILE` | off | Stage timings on stderr |
+
+`build/qwen3-asr-server-metal MODEL_DIR --bench` times the decode kernel. With `Q3_BENCH_GEMM=1` it times every compiled tile on the engine's GEMM shapes (TFLOPS); with `Q3_BENCH_GEMM=d` on a decode step's shapes (GB/s). Run it before choosing settings for a new machine.
 
 ## Checked
 
@@ -90,4 +105,31 @@ Mac mini M6, 16 GB, 2026-12-01.
 | Log-Mel against the reference | relative RMS 5e-7 |
 | Encoder output against the BF16 model | 0.4 % |
 | Tokens on the reference clip | all 31 identical to the MLX 8-bit run; a batch of eight gives the same tokens |
-| 5-minute clips, end to end | 9–29 s, of which diarization 7–11 s |
+| 5-minute clips, end to end | 9–29 s, of which diarization 7–11 s (before the tuning below) |
+
+## Measured on three Macs
+
+2026-12-04 and 2026-12-05. The same weights and 36 five-minute recordings of noisy, code-switched Spanish/English conversation, sent as a client sends them (IMA ADPCM WAV). Single stream is one request at a time; throughput is a load test with two requests in flight per server.
+
+| | Mac Studio M5 Max | Mac mini M6 | Mac Studio M1 Max |
+|---|---|---|---|
+| GPU cores, memory | 32, 36 GB | 12, 16 GB | 24, 32 GB |
+| Transcripts | identical | identical | identical |
+| One clip, single stream | 4.1 s | 9.7 s | 11.4 s |
+| 1 server | 879 clips/h | 377 clips/h | 311 clips/h |
+| 2 servers | — | **403 clips/h** | **370 clips/h** |
+| 3 servers | **1,206 clips/h** | 243 clips/h (16 GB runs out) | 356 clips/h |
+
+A fourth server on the M5 Max adds nothing (1,205 clips/h). Three Mac minis at two servers each (1,209 clips/h) match one M5 Max. The M1 Max has twice the M6's GPU cores and memory and is still 8 % behind it: its GPU has no neural accelerators, so `matmul2d` reaches 5–7 TFLOPS on these shapes against 33–40 on the M5 Max.
+
+What the tuning changed, with byte-identical output (all 36 transcripts):
+
+| Machine | Before | After | Changes |
+|---|---|---|---|
+| M5 Max | 7.1 s a clip; 506 / 801 clips/h (1 / 3 servers) | 4.1 s; 879 / 1,206 | Diarization batched on the GPU, implicit-GEMM ResNet stages 0–1, deferred batch norms, two-row decode kernel |
+| M6 | 13.3 s; 264 / 314 clips/h (1 / 2 servers) | 9.7 s; 377 / 403 | The same build |
+| M1 Max | 13.2 s; 269 / 301 clips/h (1 / 2 servers) | 11.4 s; 311 / 370 | M1 only: im2col + GEMM for the ResNet, 32x32 diarization tile, 32x16 Qwen3 GEMM tile |
+
+On the M1 Max, decoding is 45 % of a clip: the 8-bit matrix-vector kernel reads about 60 GB/s of weights with eight turns. An FP16 GEMM on an 8x16 tile would read the equivalent of 70–135 GB/s, at 3.4 GB more memory per server and with tokens no longer identical to the 8-bit kernel's. That is not built.
+
+The diarization changes are described in the [Community-1 guide](../speaker-diarization-community-1/README.md#gpu-batching).

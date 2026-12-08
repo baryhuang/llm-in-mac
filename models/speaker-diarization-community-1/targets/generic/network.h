@@ -15,4 +15,9 @@ int diar_embed(const diar_checkpoint *model, const float *audio, const float *ma
                float *embeddings);
 int diar_fbank(const float *audio, size_t samples, float *features);
 void diar_powerset(const float *probabilities, float *masks, size_t frames);
+/* Batched forms (the Metal backend): n consecutive windows, n x DIAR_SAMPLES audio, n x DIAR_FRAMES x 7
+ * probabilities / n x DIAR_FRAMES x 3 masks / n x 3 x 256 embeddings; each window as the one-window call. */
+int diar_segment_batch(const diar_checkpoint *model, const float *audio, int n, float *probabilities);
+int diar_embed_batch(const diar_checkpoint *model, const float *audio, const float *masks, int n, float *embeddings);
+int diar_batch_sizes(int *segment, int *embed);
 #endif

@@ -191,7 +191,7 @@ The checkpoints are read as published; there is no conversion step.
 build/diarize-community-metal weights/community1 clip.wav
 ```
 
-Input is a mono PCM16 16 kHz WAV of up to five minutes. The command prints the speaker intervals as JSON. A five-minute clip takes about 11 seconds on a Mac mini M6.
+Input is a mono PCM16 16 kHz WAV of up to five minutes. The command prints the speaker intervals as JSON. A five-minute clip takes about 4 seconds on a Mac mini M6 and about 2.5 seconds on a Mac Studio M5 Max.
 
 Full guide, checksums, and licenses: [Speaker diarization (Community-1)](models/speaker-diarization-community-1/README.md).
 
@@ -258,6 +258,16 @@ curl -s http://127.0.0.1:8091/health
 ```sh
 build/qwen3-asr-server-metal weights/qwen3-asr --wav clip.wav        # transcript as JSON
 ```
+
+**Speed on three Macs** (Qwen3-ASR with speaker labels, five-minute clips, 2026-12-04 and 12-05)
+
+| | Mac Studio M5 Max | Mac mini M6 | Mac Studio M1 Max |
+|---|---|---|---|
+| GPU cores, memory | 32, 36 GB | 12, 16 GB | 24, 32 GB |
+| One clip | 4.1 s | 9.7 s | 11.4 s |
+| Clips per hour, best | 1,206 (3 servers) | 403 (2 servers) | 370 (2 servers) |
+
+Each machine produces the same transcripts. Method and per-machine settings: [Qwen3-ASR](models/qwen3-asr-1.7b/README.md#measured-on-three-macs).
 
 Guides: [Whisper](models/whisper-large-v3-turbo/README.md) · [Qwen3-ASR](models/qwen3-asr-1.7b/README.md)
 

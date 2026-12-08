@@ -154,62 +154,91 @@ int diar_run(const char *directory, const float *audio, size_t samples, int segm
         emb[i] = NAN;
     size_t train_n = 0;
     int any = 0;
-    for (size_t c = 0; c < chunks; ++c) {
-        float p[DIAR_FRAMES * 7];
-        memset(window, 0, DIAR_SAMPLES * sizeof(float));
-        size_t off = c * 16000, n = samples - off;
-        if (n > DIAR_SAMPLES)
-            n = DIAR_SAMPLES;
-        memcpy(window, audio + off, n * sizeof(float));
-        if (cancel && cancel(context))
-            goto done;
-        if (diar_segment(&segmentation, window, p)) {
-            fprintf(stderr, "segmentation failed\n");
-            goto done;
-        }
-        float *mask = masks + c * DIAR_FRAMES * 3;
-        diar_powerset(p, mask, DIAR_FRAMES);
-        /* Zero padded tail frames cannot describe speech outside the input. */
-        int active = 0;
-        for (int t = 0; t < DIAR_FRAMES; ++t)
-            for (int s = 0; s < 3; ++s) {
-                if (t * 270 + 495.5 >= n)
-                    mask[t * 3 + s] = 0;
-                active += mask[t * 3 + s] > 0;
+    /* Batched (Metal): segment every window first, then embed the active ones; results are kept per chunk and the
+       training set is collected in chunk order, as the one-window loop does. */
+    int seg_b = 1, emb_b = 1;
+    if (diar_batch_sizes(&seg_b, &emb_b)) goto done;
+    {
+        const int maxb = seg_b > emb_b ? seg_b : emb_b;
+        float *wins = calloc((size_t)maxb * DIAR_SAMPLES, sizeof(float));
+        float *probs = malloc((size_t)seg_b * DIAR_FRAMES * 7 * sizeof(float));
+        float *cleans = malloc(chunks * DIAR_FRAMES * 3 * sizeof(float));
+        float *bclean = malloc((size_t)emb_b * DIAR_FRAMES * 3 * sizeof(float));
+        float *bemb = malloc((size_t)emb_b * 3 * 256 * sizeof(float));
+        int *counts = calloc(chunks * 3, sizeof(int));
+        size_t *todo = malloc(chunks * sizeof(size_t)), ntodo = 0;
+        int failed = !wins || !probs || !cleans || !bclean || !bemb || !counts || !todo;
+#define DIAR_WINDOW(dst, c) do { size_t off_ = (c) * 16000, n_ = samples - off_; if (n_ > DIAR_SAMPLES) n_ = DIAR_SAMPLES; \
+            memset((dst), 0, DIAR_SAMPLES * sizeof(float)); memcpy((dst), audio + off_, n_ * sizeof(float)); } while (0)
+        for (size_t c0 = 0; c0 < chunks && !failed; c0 += seg_b) {
+            const int nb = (int)(chunks - c0 < (size_t)seg_b ? chunks - c0 : (size_t)seg_b);
+            for (int b = 0; b < nb; ++b) DIAR_WINDOW(wins + (size_t)b * DIAR_SAMPLES, c0 + b);
+            if (cancel && cancel(context)) { failed = 1; break; }
+            if (diar_segment_batch(&segmentation, wins, nb, probs)) {
+                fprintf(stderr, "segmentation failed\n");
+                failed = 1; break;
             }
-        any |= active > 0;
-        if (segment_only || !active)
-            continue;
-        if (!embedding.mapping) {
-            if (snprintf(path, sizeof(path), "%s/embedding-pytorch_model.bin", directory) >=
-                    (int)sizeof(path) ||
-                diar_checkpoint_open(&embedding, path))
-                goto done;
-        }
-        float clean[DIAR_FRAMES * 3];
-        int counts[3] = {0};
-        for (int t = 0; t < DIAR_FRAMES; ++t) {
-            int count = (int)(mask[t * 3] + mask[t * 3 + 1] + mask[t * 3 + 2]);
-            for (int s = 0; s < 3; ++s) {
-                clean[t * 3 + s] = count < 2 ? mask[t * 3 + s] : 0;
-                counts[s] += (int)clean[t * 3 + s];
-            }
-        }
-        for (int s = 0; s < 3; ++s)
-            if (counts[s] <= 2)
+            for (int b = 0; b < nb; ++b) {
+                const size_t c = c0 + b, n = samples - c * 16000 < DIAR_SAMPLES ? samples - c * 16000 : DIAR_SAMPLES;
+                float *mask = masks + c * DIAR_FRAMES * 3;
+                diar_powerset(probs + (size_t)b * DIAR_FRAMES * 7, mask, DIAR_FRAMES);
+                /* Zero padded tail frames cannot describe speech outside the input. */
+                int active = 0;
                 for (int t = 0; t < DIAR_FRAMES; ++t)
-                    clean[t * 3 + s] = mask[t * 3 + s];
-        if (cancel && cancel(context))
-            goto done;
-        if (diar_embed(&embedding, window, clean, emb + c * 3 * 256)) {
-            fprintf(stderr, "embedding failed\n");
-            goto done;
-        }
-        for (int s = 0; s < 3; ++s)
-            if (counts[s] >= 0.2 * DIAR_FRAMES && isfinite(emb[(c * 3 + s) * 256])) {
-                memcpy(train + train_n * 256, emb + (c * 3 + s) * 256, 256 * sizeof(float));
-                ++train_n;
+                    for (int s = 0; s < 3; ++s) {
+                        if (t * 270 + 495.5 >= n)
+                            mask[t * 3 + s] = 0;
+                        active += mask[t * 3 + s] > 0;
+                    }
+                any |= active > 0;
+                if (segment_only || !active)
+                    continue;
+                float *clean = cleans + c * DIAR_FRAMES * 3;
+                int *cnt = counts + c * 3;
+                for (int t = 0; t < DIAR_FRAMES; ++t) {
+                    int count = (int)(mask[t * 3] + mask[t * 3 + 1] + mask[t * 3 + 2]);
+                    for (int s = 0; s < 3; ++s) {
+                        clean[t * 3 + s] = count < 2 ? mask[t * 3 + s] : 0;
+                        cnt[s] += (int)clean[t * 3 + s];
+                    }
+                }
+                for (int s = 0; s < 3; ++s)
+                    if (cnt[s] <= 2)
+                        for (int t = 0; t < DIAR_FRAMES; ++t)
+                            clean[t * 3 + s] = mask[t * 3 + s];
+                todo[ntodo++] = c;
             }
+        }
+        if (!failed && ntodo) {
+            if (snprintf(path, sizeof(path), "%s/embedding-pytorch_model.bin", directory) >= (int)sizeof(path) ||
+                diar_checkpoint_open(&embedding, path))
+                failed = 1;
+        }
+        for (size_t i0 = 0; i0 < ntodo && !failed; i0 += emb_b) {
+            const int nb = (int)(ntodo - i0 < (size_t)emb_b ? ntodo - i0 : (size_t)emb_b);
+            for (int b = 0; b < nb; ++b) {
+                DIAR_WINDOW(wins + (size_t)b * DIAR_SAMPLES, todo[i0 + b]);
+                memcpy(bclean + (size_t)b * DIAR_FRAMES * 3, cleans + todo[i0 + b] * DIAR_FRAMES * 3, DIAR_FRAMES * 3 * sizeof(float));
+            }
+            if (cancel && cancel(context)) { failed = 1; break; }
+            if (diar_embed_batch(&embedding, wins, bclean, nb, bemb)) {
+                fprintf(stderr, "embedding failed\n");
+                failed = 1; break;
+            }
+            for (int b = 0; b < nb; ++b)
+                memcpy(emb + todo[i0 + b] * 3 * 256, bemb + (size_t)b * 3 * 256, 3 * 256 * sizeof(float));
+        }
+#undef DIAR_WINDOW
+        for (size_t i = 0; i < ntodo && !failed; ++i) {
+            const size_t c = todo[i];
+            for (int s = 0; s < 3; ++s)
+                if (counts[c * 3 + s] >= 0.2 * DIAR_FRAMES && isfinite(emb[(c * 3 + s) * 256])) {
+                    memcpy(train + train_n * 256, emb + (c * 3 + s) * 256, 256 * sizeof(float));
+                    ++train_n;
+                }
+        }
+        free(wins); free(probs); free(cleans); free(bclean); free(bemb); free(counts); free(todo);
+        if (failed) goto done;
     }
     if (segment_only) {
         out->chunks = chunks;

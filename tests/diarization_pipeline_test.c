@@ -8,14 +8,19 @@
 #include <stdlib.h>
 #include <string.h>
 static int scenario, chunk, current;
+/* The pipeline segments every window before it embeds the active ones, so the
+   embedding stub takes the window index from the order the masks came out. */
+static int active_chunks[64], active_head, active_tail;
+/* Likewise a batch is segmented before its masks are read. */
+static int segmented[64], seg_head, seg_tail;
 int diar_checkpoint_open(diar_checkpoint *c, const char *path) {
     (void)path; c->mapping = c; return 0;
 }
 void diar_checkpoint_close(diar_checkpoint *c) { c->mapping = NULL; }
 int diar_segment(const diar_checkpoint *m, const float *a, float *p) {
-    (void)m; (void)a; memset(p,0,DIAR_FRAMES*7*sizeof(float)); current=chunk++; return 0;
+    (void)m; (void)a; memset(p,0,DIAR_FRAMES*7*sizeof(float)); segmented[seg_tail++]=chunk++; return 0;
 }
-void diar_powerset(const float *p, float *mask, size_t frames) {
+static void powerset_fill(const float *p, float *mask, size_t frames) {
     (void)p; memset(mask,0,frames*3*sizeof(float));
     if (scenario == 5) return;
     if (scenario == 6) {
@@ -38,6 +43,16 @@ void diar_powerset(const float *p, float *mask, size_t frames) {
         mask[10*3]=1;
     }
 }
+static void note_active(const float *mask, size_t frames) {
+    for (size_t i = 0; i < frames*3; ++i)
+        if (mask[i] > 0) { active_chunks[active_tail++] = current; return; }
+}
+void diar_powerset(const float *p, float *mask, size_t frames) {
+    assert(seg_head < seg_tail);
+    current = segmented[seg_head++];
+    powerset_fill(p, mask, frames);
+    note_active(mask, frames);
+}
 int diar_embed(const diar_checkpoint *m, const float *a, const float *mask, float *e) {
     (void)m; (void)a; (void)mask;
     for(int i=0;i<3*256;++i)e[i]=NAN;
@@ -49,6 +64,21 @@ int diar_embed(const diar_checkpoint *m, const float *a, const float *mask, floa
     }
     return 0;
 }
+int diar_segment_batch(const diar_checkpoint *m, const float *a, int n, float *p) {
+    for (int b = 0; b < n; ++b)
+        if (diar_segment(m, a + (size_t)b*DIAR_SAMPLES, p + (size_t)b*DIAR_FRAMES*7)) return 1;
+    return 0;
+}
+int diar_embed_batch(const diar_checkpoint *m, const float *a, const float *mask, int n, float *e) {
+    for (int b = 0; b < n; ++b) {
+        assert(active_head < active_tail);
+        current = active_chunks[active_head++];
+        if (diar_embed(m, a + (size_t)b*DIAR_SAMPLES, mask + (size_t)b*DIAR_FRAMES*3, e + (size_t)b*3*256)) return 1;
+    }
+    return 0;
+}
+/* Batches of different sizes, so a batch boundary falls inside a clip. */
+int diar_batch_sizes(int *segment, int *embed) { *segment = 3; *embed = 2; return 0; }
 int diar_plda_open(diar_plda *p,const char *a,const char *b) {
     (void)p;(void)a;(void)b;return 0;
 }
@@ -64,7 +94,7 @@ int diar_cluster(const diar_plda *p,const float *e,size_t n,float *cent) {
 int main(void) {
     float *audio=calloc(192000,sizeof(float)); assert(audio);
     for(scenario=0;scenario<9;++scenario) {
-        chunk=0; diar_result r={0};
+        chunk=0; active_head=active_tail=seg_head=seg_tail=0; diar_result r={0};
         int rc=diar_run("synthetic",audio,192000,0,&r,NULL,NULL);
         if(scenario==7 || scenario==3) assert(rc && !r.exclusive_count);
         else if (scenario==2 || scenario==5 || scenario==6)

@@ -32,7 +32,7 @@
 
 enum { MELS = 128, CHUNK = 100, CHUNK_TOK = 13, WIN_TOK = 104, ED = 1024, EH = 16, EFF = 4096, EL = 24, CH = 480,
        D = 2048, L = 28, QH = 16, KVH = 8, HD = 128, FF = 6144, VOCAB = 151936, OUT_D = 2048,
-       MAXB = 8, MAXSEQ = 1024 };
+       MAXB = 8, MAXSEQ = 1024 };   /* MAXB: turns decoded together (16 was slower on the M5 Max, 2026-12-04) */
 static const int PRE[] = {151644, 8948, 198, 151645, 198, 151644, 872, 198, 151669};
 static const int POST[] = {151670, 151645, 198, 151644, 77091, 198};
 #define NPRE 9
@@ -111,8 +111,22 @@ static void groups(enc *x, size_t gx, size_t gy, size_t threads)
 static void gemm(enc *x, bv a, bv b, bv c, int m, int n, int k)
 {
     int g[4] = {m, n, k, 0};
-    use(x, @"gemm_nt"); arg(x, a, 0); arg(x, b, 1); arg(x, c, 2); val(x, g, sizeof g, 3);
-    groups(x, (n + 31) / 32, (m + 63) / 64, PSO[@"gemm_nt"].threadExecutionWidth * 4);
+    /* The matmul2d tile: 64x32 on 4 simdgroups where the GPU has neural accelerators (M5 Max, M6); on an M1 the
+       small 32x16 tile on one simdgroup is ~22 % faster (5.3 -> 6.5 TFLOPS on the prefill shapes, M1 Max 2026-12-05).
+       Q3_GEMM_TILE=TMxTNsSG picks any tile compiled in qwen3_kernels.metal. Same result either way. */
+    static NSString *kn; static int tm = 64, tn = 32, sg = 4;
+    if (!kn) {
+        const char *e = getenv("Q3_GEMM_TILE"); int a_, b_, c_;
+        kn = @"gemm_nt";
+        if (!e && [DEV.name hasPrefix:@"Apple M1"]) e = "32x16s1";
+        if (e && sscanf(e, "%dx%ds%d", &a_, &b_, &c_) == 3) {
+            NSString *cand = [NSString stringWithFormat:@"gemm_nt_%dx%ds%d", a_, b_, c_];
+            if (PSO[cand]) { kn = cand; tm = a_; tn = b_; sg = c_; }
+            else fprintf(stderr, "[qwen3-metal] Q3_GEMM_TILE=%s: no such kernel, using 64x32s4\n", e);
+        }
+    }
+    use(x, kn); arg(x, a, 0); arg(x, b, 1); arg(x, c, 2); val(x, g, sizeof g, 3);
+    groups(x, (n + tn - 1) / tn, (m + tm - 1) / tm, PSO[kn].threadExecutionWidth * sg);
 }
 static void bias_act(enc *x, bv y, Buf bias, bv res, bv yh, uint32_t n, uint32_t cols, uint32_t act, int has_res, int want_h)
 {
@@ -388,8 +402,12 @@ static void qgemm(enc *x, q3_model *m, const QLin *w, bv a, bv c, int rows)
 static void qmv(enc *x, const QLin *w, bv in, int nb, bv out)
 {
     uint32_t p[4] = {(uint32_t)w->rows, (uint32_t)w->cols, (uint32_t)nb, 0};
-    use(x, @"qmv"); arg(x, B(w->q), 0); arg(x, B(w->s), 1); arg(x, B(w->z), 2); arg(x, in, 3); arg(x, out, 4); val(x, p, 16, 5);
-    groups(x, (w->rows + 7) / 8, 1, 256);
+    static int rows_per_sg = -1;   /* Q3_QMV_ROWS: 1 (the one-row kernel), 2 (default: best on the M5 Max) or 4 */
+    if (rows_per_sg < 0) { const char *e = getenv("Q3_QMV_ROWS"); rows_per_sg = e ? atoi(e) : 2; if (rows_per_sg != 1 && rows_per_sg != 4) rows_per_sg = 2; }
+    const int r = nb <= 8 ? rows_per_sg : 1;
+    NSString *k = r == 4 ? @"qmv4" : r == 2 ? @"qmv2" : @"qmv";
+    use(x, k); arg(x, B(w->q), 0); arg(x, B(w->s), 1); arg(x, B(w->z), 2); arg(x, in, 3); arg(x, out, 4); val(x, p, 16, 5);
+    groups(x, (w->rows + 8 * r - 1) / (8 * r), 1, 256);
 }
 static void decoder_pass(enc *x, q3_model *m, Work *w, int rows, int prefill)
 {
@@ -529,6 +547,36 @@ float *q3_debug_logits(q3_model *m, const float *audio, size_t samples)
 }
 void q3_bench(q3_model *m)
 {
+    if (getenv("Q3_BENCH_GEMM")) {
+        /* every matmul2d tile on the engine's GEMM shapes, TFLOPS; Q3_BENCH_GEMM=d: a decode step's shapes (8, 1 and
+           4 rows), GB/s of fp16 weights with B walked through 1 GB */
+        const int dec0 = getenv("Q3_BENCH_GEMM")[0] == 'd', dec = dec0;
+        const int shp[][3] = {{dec ? 8 : 1800, 2048, 2048}, {dec ? 8 : 1800, 6144, 2048}, {dec ? 8 : 1800, 2048, 6144}, {dec ? 1 : 300, dec ? 2048 : 1280, dec ? 2048 : 1280},
+                              {dec ? 1 : 300, dec ? 6144 : 5120, dec ? 2048 : 1280}, {dec ? 1 : 300, dec ? 2048 : 1280, dec ? 6144 : 5120}, {dec ? 4 : 2600, dec ? 6144 : 480, dec ? 2048 : 4320}};
+        Buf a = buffer((size_t)2600 * 6144 * 2), b = buffer(dec0 ? (size_t)40 * 6144 * 2048 * 2 : (size_t)6144 * 6144 * 2), c = buffer((size_t)2600 * 6144 * 4);
+        for (size_t i = 0; i < a.length / 2; ++i) ((uint16_t *)a.contents)[i] = 0x3800 + (i * 7 & 255);
+        for (size_t i = 0; i < b.length / 2; ++i) ((uint16_t *)b.contents)[i] = 0x3400 + (i * 13 & 255);
+        NSArray *names = [[PSO.allKeys filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"SELF BEGINSWITH 'gemm_nt'"]] sortedArrayUsingSelector:@selector(compare:)];
+        for (NSString *kn in names) {
+            int tm = 64, tn = 32, sg = 4; sscanf(kn.UTF8String, "gemm_nt_%dx%ds%d", &tm, &tn, &sg);
+            fprintf(stderr, "[gemm] %-18s", kn.UTF8String);
+            for (int s = 0; s < 7; ++s) {
+                int g[4] = {shp[s][0], shp[s][1], shp[s][2], 0}; double best = 1e9;
+                for (int rep = 0; rep < 3; ++rep) {
+                    enc x; double t0 = clk(); begin(&x);
+                    for (int i = 0; i < (dec ? 40 : 4); ++i) {
+                        use(&x, kn); arg(&x, B(a), 0); arg(&x, dec ? BO(b, (size_t)i * 6144 * 2048 * 2) : B(b), 1); arg(&x, B(c), 2); val(&x, g, sizeof g, 3);
+                        groups(&x, (g[1] + tn - 1) / tn, (g[0] + tm - 1) / tm, PSO[kn].threadExecutionWidth * sg);
+                    }
+                    finish(&x); double t = (clk() - t0) / (dec ? 40 : 4); if (t < best) best = t;
+                }
+                if (dec) fprintf(stderr, " %5.0f", 2.0 * g[1] * g[2] / best / 1e9);   /* GB/s of fp16 weights */
+                else fprintf(stderr, " %5.2f", 2.0 * g[0] * g[1] * g[2] / best / 1e12);
+            }
+            fprintf(stderr, "\n");
+        }
+        return;
+    }
     Work w; work_alloc(&w, MAXB);
     for (int nb = 1; nb <= 8; nb *= 8) {
         enc x; double t0 = clk(); begin(&x);
