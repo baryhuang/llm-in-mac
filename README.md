@@ -12,6 +12,8 @@ Each model gets its own hand-written runtime: a fixed graph, memory-mapped weigh
 | [Qwen3-ASR-1.7B](models/qwen3-asr-1.7b/README.md) | Multilingual speech → text with speakers | OpenAI-style transcription API |
 | [Speaker diarization](models/speaker-diarization-community-1/README.md) | Who spoke when | CLI, built into both speech servers |
 
+For comparison, measured on llama.cpp rather than a native runtime: [Qwen4-35B-A3B on a Mac Studio M5 Max](models/qwen4-35b-a3b/README.md), 76 → 133 tokens/s single stream.
+
 ## Set it up with an AI assistant
 
 Copy this prompt into Claude Code, Codex, Cursor, or any coding agent running on your Mac:
