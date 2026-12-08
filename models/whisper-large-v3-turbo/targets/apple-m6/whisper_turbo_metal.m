@@ -513,7 +513,12 @@ int cllm_whisper_turbo_decoder_consume(const cllm_whisper_turbo_decoder_weights 
 /* Device copies of checkpoint tensors, keyed by tensor name (not by host address: the server maps the checkpoint
    again on every request, and an address-keyed cache would upload the weights again whenever it lands elsewhere). */
 static NSMutableDictionary<NSString *, id<MTLBuffer>> *WCACHE;
+/* Windows are batched (2026-12-04): segmentation runs up to SEG_B ten-second windows in one command buffer -- the
+   BiLSTM's 589 sequential steps then run as 2 x SEG_B threadgroups instead of 2 -- and the embedding ResNet runs EMB_B
+   windows per GEMM. Each window's arithmetic is the one-window path's. DIAR_SEG_BATCH / DIAR_EMB_BATCH override. */
 static struct { id<MTLBuffer> sx, sy, sz, gates, filters, ea, eb, ec, es, cols; } DZ;
+static int SEG_B = 64, EMB_B = 8;
+static float *FBANK;
 
 static const float *wt(const diar_checkpoint *m, const char *name, int rank, size_t a, size_t b, size_t c, size_t d)
 {
@@ -527,13 +532,25 @@ static int diar_ready(void)
 {
     if (DZ.sx) return 0;
     if (metal_init()) return -1;
+    const char *e;
+    if ((e = getenv("DIAR_SEG_BATCH")) && atoi(e) > 0) SEG_B = atoi(e);
+    if ((e = getenv("DIAR_EMB_BATCH")) && atoi(e) > 0) EMB_B = atoi(e);
     WCACHE = [NSMutableDictionary new];
-    DZ.sx = buffer((size_t)DIAR_SAMPLES * 4); DZ.sy = buffer((size_t)5325 * 80 * 4); DZ.sz = buffer((size_t)DIAR_FRAMES * 256 * 4);
-    DZ.gates = buffer((size_t)2 * DIAR_FRAMES * 512 * 4); DZ.filters = buffer((size_t)80 * 251 * 4);
-    const size_t act = (size_t)80 * 998 * 32;
+    const size_t sb = (size_t)SEG_B, eb = (size_t)EMB_B;
+    DZ.sx = buffer(sb * DIAR_SAMPLES * 4); DZ.sy = buffer(sb * 5325 * 80 * 4); DZ.sz = buffer(sb * DIAR_FRAMES * 256 * 4);
+    DZ.gates = buffer(2 * sb * DIAR_FRAMES * 512 * 4); DZ.filters = buffer((size_t)80 * 251 * 4);
+    const size_t act = (size_t)80 * 998 * 32 * eb;
     DZ.ea = buffer(act * 4); DZ.eb = buffer(act * 4); DZ.ec = buffer(act * 4); DZ.es = buffer(act * 4);
     DZ.cols = buffer(act * 9 * 2);
-    return DZ.cols ? 0 : -1;
+    FBANK = malloc(eb * 998 * 80 * sizeof(float));
+    return DZ.cols && FBANK ? 0 : -1;
+}
+
+static void grid2(enc *x, NSString *name, size_t n, size_t windows)
+{
+    id<MTLComputePipelineState> p = PSO[name];
+    NSUInteger tg = MIN((NSUInteger)256, p.maxTotalThreadsPerThreadgroup);
+    [x->e dispatchThreads:MTLSizeMake(n ? n : 1, windows, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
 }
 
 /* f32 tensor cached by name */
@@ -576,19 +593,25 @@ static int dbg_check(const char *what, id<MTLBuffer> b, size_t n)
     fprintf(stderr, "[metal-debug] %s: %zu non-finite of %zu, max |x| %g\n", what, bad, n, mx);
     return 0;
 }
-int diar_segment(const diar_checkpoint *m, const float *audio, float *prob)
+int diar_segment_batch(const diar_checkpoint *m, const float *audio, int nw, float *prob)
 {
     @autoreleasepool {
         if (diar_ready()) return -1;
-        const float *nw = wt(m, "sincnet.wav_norm1d.weight", 1, 1, 0, 0, 0), *nb = wt(m, "sincnet.wav_norm1d.bias", 1, 1, 0, 0, 0);
-        if (!nw || !nb) return -1;
-        double mean = 0, var = 0;
-        for (int i = 0; i < DIAR_SAMPLES; ++i) mean += audio[i];
-        mean /= DIAR_SAMPLES;
-        for (int i = 0; i < DIAR_SAMPLES; ++i) { const double z = audio[i] - mean; var += z * z; }
-        const float sc = nw[0] / sqrtf((float)(var / DIAR_SAMPLES) + 1e-5f);
-        float *x0 = DZ.sx.contents;
-        for (int i = 0; i < DIAR_SAMPLES; ++i) x0[i] = (audio[i] - (float)mean) * sc + nb[0];
+        if (nw < 1 || nw > SEG_B) return -1;
+        const float *nwt = wt(m, "sincnet.wav_norm1d.weight", 1, 1, 0, 0, 0), *nbs = wt(m, "sincnet.wav_norm1d.bias", 1, 1, 0, 0, 0);
+        if (!nwt || !nbs) return -1;
+        const float w0 = nwt[0], b0 = nbs[0];
+        float *xall = DZ.sx.contents;
+        dispatch_apply((size_t)nw, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t w) {
+            const float *in = audio + w * DIAR_SAMPLES;
+            float *x0 = xall + w * DIAR_SAMPLES;
+            double mean = 0, var = 0;
+            for (int i = 0; i < DIAR_SAMPLES; ++i) mean += in[i];
+            mean /= DIAR_SAMPLES;
+            for (int i = 0; i < DIAR_SAMPLES; ++i) { const double z = in[i] - mean; var += z * z; }
+            const float sc = w0 / sqrtf((float)(var / DIAR_SAMPLES) + 1e-5f);
+            for (int i = 0; i < DIAR_SAMPLES; ++i) x0[i] = (in[i] - (float)mean) * sc + b0;
+        });
         const float *low = wt(m, "sincnet.conv1d.0.filterbank.low_hz_", 2, 40, 1, 0, 0),
                     *band = wt(m, "sincnet.conv1d.0.filterbank.band_hz_", 2, 40, 1, 0, 0),
                     *win = wt(m, "sincnet.conv1d.0.filterbank.window_", 1, 125, 0, 0, 0),
@@ -610,7 +633,7 @@ int diar_segment(const diar_checkpoint *m, const float *audio, float *prob)
         }
         enc x;
         begin(&x);
-        /* three conv + |.|/max-pool + instance norm + leaky stages: outputs sy, sz, sx */
+        /* three conv + |.|/max-pool + instance norm + leaky stages: outputs sy, sz, sx, each [nw][t][c] */
         id<MTLBuffer> outs[3] = {DZ.sy, DZ.sz, DZ.sx};
         id<MTLBuffer> in = DZ.sx;
         int t = DIAR_SAMPLES, ci = 1;
@@ -623,26 +646,28 @@ int diar_segment(const diar_checkpoint *m, const float *audio, float *prob)
                 snprintf(name, sizeof name, "sincnet.conv1d.%d.weight", layer);
                 snprintf(bname, sizeof bname, "sincnet.conv1d.%d.bias", layer);
                 const float *hw = wt(m, name, 3, co, ci, kernel, 0), *hb = wt(m, bname, 1, co, 0, 0, 0);
-                if (!hw || !hb) return -1;
+                if (!hw || !hb) { finish(&x); return -1; }
                 w = cached(name, hw, (size_t)co * ci * kernel); b = cached(bname, hb, co);
             }
-            struct { int ci, co, kernel, stride, absolute, nt; } a = {ci, co, kernel, stride, !layer, nt};
-            use(&x, @"conv1_pool"); arg(&x, fbv(in, 0), 0); arg(&x, fbv(w, 0), 1); arg(&x, fbv(b, 0), 2); arg(&x, fbv(outs[layer], 0), 3);
+            struct { int ci, co, kernel, stride, absolute, nt; long xs, ys; } a =
+                {ci, co, kernel, stride, !layer, nt, (long)t * ci, (long)nt * co};
+            NSString *ck = @"conv1_pool8";
+            use(&x, ck); arg(&x, fbv(in, 0), 0); arg(&x, fbv(w, 0), 1); arg(&x, fbv(b, 0), 2); arg(&x, fbv(outs[layer], 0), 3);
             val(&x, &a, sizeof a, 4);
-            grid1(&x, @"conv1_pool", (size_t)nt * co);
+            [x.e dispatchThreadgroups:MTLSizeMake((nt + 255) / 256, (co + 7) / 8, nw) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             snprintf(name, sizeof name, "sincnet.norm1d.%d.weight", layer);
             snprintf(bname, sizeof bname, "sincnet.norm1d.%d.bias", layer);
             const float *g = wt(m, name, 1, co, 0, 0, 0), *be = wt(m, bname, 1, co, 0, 0, 0);
-            if (!g || !be) return -1;
+            if (!g || !be) { finish(&x); return -1; }
             uint32_t tc[2] = {(uint32_t)nt, (uint32_t)co};
             use(&x, @"inst_norm"); arg(&x, fbv(outs[layer], 0), 0); arg(&x, fbv(cached(name, g, co), 0), 1);
             arg(&x, fbv(cached(bname, be, co), 0), 2); val(&x, tc, 8, 3);
-            groups(&x, co, 1, 1, 256);
+            groups(&x, co, nw, 1, 256);
             in = outs[layer]; t = nt; ci = co;
         }
-        if (getenv("WT_METAL_DEBUG")) { finish(&x); dbg_check("sincnet out", in, (size_t)t * ci); begin(&x); }
-        if (t != DIAR_FRAMES) { fprintf(stderr, "[metal] segmentation frames %d\n", t); return -1; }
-        /* in = sx [589][60]; BiLSTM layers write sz, sy, sz, sy */
+        if (t != DIAR_FRAMES) { finish(&x); fprintf(stderr, "[metal] segmentation frames %d\n", t); return -1; }
+        const int rows = nw * DIAR_FRAMES;
+        /* in = sx [nw][589][60]; BiLSTM layers write sz, sy, sz, sy */
         id<MTLBuffer> lb[2] = {DZ.sz, DZ.sy};
         id<MTLBuffer> xin = in;
         int which = 0;
@@ -655,12 +680,11 @@ int diar_segment(const diar_checkpoint *m, const float *audio, float *prob)
             NSString *kb = [NSString stringWithUTF8String:key];
             for (int rev = 0; rev < 2; ++rev) {
                 char name[192];
-                const char *suffix = rev ? "_reverse" : "";
-                snprintf(name, sizeof name, "lstm.weight_ih_l%d%s", layer, suffix);
+                snprintf(name, sizeof name, "lstm.weight_ih_l%d%s", layer, rev ? "_reverse" : "");
                 const float *wi = wt(m, name, 2, 512, ci, 0, 0);
-                if (!wi) return -1;
-                gemm_f32(&x, fbv(xin, 0), fbv(cached(name, wi, (size_t)512 * ci), 0), fbv(DZ.gates, (size_t)rev * DIAR_FRAMES * 512),
-                         DIAR_FRAMES, 512, ci);
+                if (!wi) { finish(&x); return -1; }
+                gemm_f32(&x, fbv(xin, 0), fbv(cached(name, wi, (size_t)512 * ci), 0),
+                         fbv(DZ.gates, (size_t)rev * rows * 512), rows, 512, ci);
             }
             if (!WCACHE[kw]) {
                 id<MTLBuffer> whT = buffer((size_t)2 * 128 * 512 * 2), bias = buffer((size_t)2 * 512 * 4);
@@ -672,7 +696,7 @@ int diar_segment(const diar_checkpoint *m, const float *audio, float *prob)
                     snprintf(n2, sizeof n2, "lstm.bias_ih_l%d%s", layer, suffix);
                     snprintf(n3, sizeof n3, "lstm.bias_hh_l%d%s", layer, suffix);
                     const float *wh = wt(m, n1, 2, 512, 128, 0, 0), *bi = wt(m, n2, 1, 512, 0, 0, 0), *bh = wt(m, n3, 1, 512, 0, 0, 0);
-                    if (!wh || !bi || !bh) return -1;
+                    if (!wh || !bi || !bh) { finish(&x); return -1; }
                     for (int j = 0; j < 512; ++j) {
                         for (int k = 0; k < 128; ++k) o[(size_t)rev * 128 * 512 + k * 512 + j] = (__fp16)wh[(size_t)j * 128 + k];
                         bo[rev * 512 + j] = bi[j] + bh[j];
@@ -680,24 +704,10 @@ int diar_segment(const diar_checkpoint *m, const float *audio, float *prob)
                 }
                 WCACHE[kw] = whT; WCACHE[kb] = bias;
             }
-            if (getenv("WT_METAL_DEBUG")) {
-                finish(&x); dbg_check("lstm gates", DZ.gates, (size_t)2 * DIAR_FRAMES * 512);
-                const __fp16 *hw = WCACHE[kw].contents; size_t bad = 0; float mx = 0;
-                for (size_t i = 0; i < 2 * 128 * 512; ++i) { float v = hw[i]; if (!isfinite(v)) ++bad; else if (fabsf(v) > mx) mx = fabsf(v); }
-                fprintf(stderr, "[metal-debug] whT layer %d: %zu non-finite, max %g; bias ok %d\n", layer, bad, mx, isfinite(((float *)WCACHE[kb].contents)[0]));
-                begin(&x);
-            }
-            const uint32_t T = DIAR_FRAMES;
+            const uint32_t tn[2] = {DIAR_FRAMES, (uint32_t)nw};
             use(&x, @"lstm2"); arg(&x, fbv(DZ.gates, 0), 0); arg(&x, hbv(WCACHE[kw], 0), 1); arg(&x, fbv(WCACHE[kb], 0), 2);
-            arg(&x, fbv(y, 0), 3); val(&x, &T, 4, 4);
-            groups(&x, 2, 1, 1, 512);
-            if (getenv("WT_METAL_DEBUG")) {
-                finish(&x); dbg_check("lstm out", y, (size_t)DIAR_FRAMES * 256);
-                const float *yy = y.contents; size_t bf = 0, br = 0; int first = -1;
-                for (int tt = 0; tt < DIAR_FRAMES; ++tt) for (int j = 0; j < 256; ++j) if (!isfinite(yy[tt * 256 + j])) { if (j < 128) ++bf; else ++br; if (first < 0) first = tt; }
-                fprintf(stderr, "[metal-debug]   forward bad %zu reverse bad %zu first frame %d\n", bf, br, first);
-                begin(&x);
-            }
+            arg(&x, fbv(y, 0), 3); val(&x, tn, 8, 4);
+            groups(&x, 2, nw, 1, 512);
             xin = y; which ^= 1; ci = 256;
         }
         const char *names[3] = {"linear.0", "linear.1", "classifier"};
@@ -707,24 +717,33 @@ int diar_segment(const diar_checkpoint *m, const float *audio, float *prob)
             snprintf(wn, sizeof wn, "%s.weight", names[i]);
             snprintf(bnm, sizeof bnm, "%s.bias", names[i]);
             const float *hw = wt(m, wn, 2, outsz[i], ins[i], 0, 0), *hb = wt(m, bnm, 1, outsz[i], 0, 0, 0);
-            if (!hw || !hb) return -1;
+            if (!hw || !hb) { finish(&x); return -1; }
             id<MTLBuffer> y = lb[which];
-            gemm_f32(&x, fbv(xin, 0), fbv(cached(wn, hw, (size_t)outsz[i] * ins[i]), 0), fbv(y, 0), DIAR_FRAMES, outsz[i], ins[i]);
-            uint32_t p[3] = {(uint32_t)(DIAR_FRAMES * outsz[i]), (uint32_t)outsz[i], i < 2 ? 1u : 0u};
+            gemm_f32(&x, fbv(xin, 0), fbv(cached(wn, hw, (size_t)outsz[i] * ins[i]), 0), fbv(y, 0), rows, outsz[i], ins[i]);
+            uint32_t p[3] = {(uint32_t)(rows * outsz[i]), (uint32_t)outsz[i], i < 2 ? 1u : 0u};
             use(&x, @"bias_leaky"); arg(&x, fbv(y, 0), 0); arg(&x, fbv(cached(bnm, hb, outsz[i]), 0), 1); val(&x, p, 12, 2);
-            grid1(&x, @"bias_leaky", (size_t)DIAR_FRAMES * outsz[i]);
+            grid1(&x, @"bias_leaky", (size_t)rows * outsz[i]);
             xin = y; which ^= 1;
         }
         if (finish(&x)) return -1;
-        memcpy(prob, xin.contents, (size_t)DIAR_FRAMES * 7 * 4);
+        memcpy(prob, xin.contents, (size_t)rows * 7 * 4);
+        for (int i = 0; i < rows; ++i) {
+            float mx = prob[i * 7], sum = 0;
+            for (int j = 1; j < 7; ++j) mx = fmaxf(mx, prob[i * 7 + j]);
+            for (int j = 0; j < 7; ++j) { prob[i * 7 + j] = expf(prob[i * 7 + j] - mx); sum += prob[i * 7 + j]; }
+            if (!isfinite(sum) || sum <= 0) { fprintf(stderr, "[metal] segmentation frame %d not finite\n", i); return -1; }
+            for (int j = 0; j < 7; ++j) prob[i * 7 + j] /= sum;
+        }
     }
-    for (int i = 0; i < DIAR_FRAMES; ++i) {
-        float mx = prob[i * 7], sum = 0;
-        for (int j = 1; j < 7; ++j) mx = fmaxf(mx, prob[i * 7 + j]);
-        for (int j = 0; j < 7; ++j) { prob[i * 7 + j] = expf(prob[i * 7 + j] - mx); sum += prob[i * 7 + j]; }
-        if (!isfinite(sum) || sum <= 0) { fprintf(stderr, "[metal] segmentation frame %d not finite (%g %g %g)\n", i, prob[i*7], prob[i*7+1], prob[i*7+6]); return -1; }
-        for (int j = 0; j < 7; ++j) prob[i * 7 + j] /= sum;
-    }
+    return 0;
+}
+
+int diar_segment(const diar_checkpoint *m, const float *audio, float *prob) { return diar_segment_batch(m, audio, 1, prob); }
+
+int diar_batch_sizes(int *segment, int *embed)
+{
+    if (diar_ready()) return -1;
+    *segment = SEG_B; *embed = EMB_B;
     return 0;
 }
 
@@ -787,8 +806,12 @@ int diar_fbank(const float *audio, size_t samples, float *out)
 }
 
 /* conv (k x k, stride, pad k/2) + folded batch norm (+relu); x [h][t][ci] -> y [oh][ot][co] */
+/* in_fold / in_mode: the batch norm still owed by the input (0 none, 1 bn, 2 bn + relu), applied by im2col as it
+   reads; defer: leave this conv's own batch norm to its reader and return it in *out_fold (2026-12-04: the separate bn
+   pass over every output was ~5 % of the ResNet). Same float operations as the bn kernel, so the same values. */
 static int conv2(enc *x, const diar_checkpoint *m, const char *base, const char *bnb, id<MTLBuffer> in, int h, int t,
-                 int ci, int co, int kernel, int stride, int relu, id<MTLBuffer> out, int *oh, int *ot)
+                 int ci, int co, int kernel, int stride, int relu, id<MTLBuffer> out, int *oh, int *ot, int nw,
+                 id<MTLBuffer> in_fold, uint32_t in_mode, int defer, id<MTLBuffer> __strong *out_fold)
 {
     char wn[192], fk[192];
     snprintf(wn, sizeof wn, "%s.weight", base);
@@ -821,30 +844,68 @@ static int conv2(enc *x, const diar_checkpoint *m, const char *base, const char 
         WCACHE[kfk] = f;
     }
     struct { int h, t, ci, kernel, stride, oh, ot; } a = {h, t, ci, kernel, stride, *oh, *ot};
+    /* stages 0-1: implicit GEMM, no cols matrix (kernels.metal conv3_tg); DIAR_NO_IMPLICIT=1 for im2col + GEMM */
+    /* On an M1 the implicit GEMM loses (M1 Max: ResNet 6.4 s against 4.9 s on the busiest clip), so it is off there
+       unless DIAR_IMPLICIT=1 */
+    static int tg_ok = -1;
+    if (tg_ok < 0) tg_ok = getenv("DIAR_NO_IMPLICIT") == NULL && (getenv("DIAR_IMPLICIT") != NULL || ![DEV.name hasPrefix:@"Apple M1"]);
+    const int itm = 64, itn = co == 32 ? 32 : 64, ikc = co == 32 ? 32 : 64;
+    if (tg_ok && kernel == 3 && (co == 32 || co == 64) && K % ikc == 0) {
+        uint32_t mc[2] = {in_mode, (uint32_t)co};
+        NSString *kn = co == 32 ? @"conv3_64_32_32" : @"conv3_64_64_64";
+        use(x, kn); arg(x, fbv(in, 0), 0); arg(x, hbv(WCACHE[kwn], 0), 1); arg(x, fbv(out, 0), 2);
+        val(x, &a, sizeof a, 3); arg(x, fbv(in_fold ? in_fold : WCACHE[kfk], 0), 4); val(x, mc, 8, 5);
+        groups(x, co / itn, (rows + itm - 1) / itm, nw, 64);
+    } else {
     use(x, @"im2col2d"); arg(x, fbv(in, 0), 0); arg(x, hbv(DZ.cols, 0), 1); val(x, &a, sizeof a, 2);
-    grid1(x, @"im2col2d", rows * K);
-    gemm(x, @"gemm_nt", hbv(DZ.cols, 0), hbv(WCACHE[kwn], 0), fbv(out, 0), (int)rows, co, K, 1, 0, 0, 0);
-    uint32_t p[3] = {(uint32_t)(rows * co), (uint32_t)co, (uint32_t)relu};
+    arg(x, fbv(in_fold ? in_fold : WCACHE[kfk], 0), 3); val(x, &in_mode, 4, 4);
+    grid2(x, @"im2col2d", rows * ci, (size_t)nw);
+    {   /* tile by output width (measured on the M5 Max; see kernels.metal) */
+        NSString *kind = co >= 128 ? @"gemm_nt_128x64" : co >= 64 ? @"gemm_nt_64x32s2" : @"gemm_nt_128x32";
+        int tm = co >= 128 ? 128 : co >= 64 ? 64 : 128, tn = co >= 128 ? 64 : 32, sg = co >= 64 && co < 128 ? 2 : 4;
+        /* DIAR_GEMM_TILE=TMxTNsSG: one tile for every width (a kernel in kernels.metal); 32x32s1 on an M1 */
+        static NSString *okind; static int otm, otn, osg = -1;
+        if (osg < 0) {
+            const char *e = getenv("DIAR_GEMM_TILE"); osg = 0;
+            if (!e && [DEV.name hasPrefix:@"Apple M1"]) e = "32x32s1";
+            if (e && sscanf(e, "%dx%ds%d", &otm, &otn, &osg) == 3) {
+                okind = [NSString stringWithFormat:@"gemm_nt_%dx%ds%d", otm, otn, osg];
+                if (!PSO[okind]) { fprintf(stderr, "[metal] DIAR_GEMM_TILE=%s: no such kernel\n", e); okind = nil; osg = 0; }
+            } else osg = 0;
+        }
+        if (okind) { kind = okind; tm = otm; tn = otn; sg = osg; }
+        gemm_args g = {(int)(rows * nw), co, K, 0, 0, 0, 0};
+        use(x, kind); arg(x, hbv(DZ.cols, 0), 0); arg(x, hbv(WCACHE[kwn], 0), 1); arg(x, fbv(out, 0), 2); val(x, &g, sizeof g, 3);
+        groups(x, (co + tn - 1) / tn, (rows * nw + tm - 1) / tm, 1, PSO[kind].threadExecutionWidth * sg);
+    }
+    }
+    if (out_fold) *out_fold = WCACHE[kfk];
+    if (defer) return 0;
+    uint32_t p[3] = {(uint32_t)(rows * nw * co), (uint32_t)co, (uint32_t)relu};
     use(x, @"bn"); arg(x, fbv(out, 0), 0); arg(x, fbv(WCACHE[kfk], 0), 1); val(x, p, 12, 2);
-    grid1(x, @"bn", rows * co);
+    grid1(x, @"bn", rows * nw * co);
     return 0;
 }
 
-int diar_embed(const diar_checkpoint *m, const float *audio, const float *masks, float *emb)
+int diar_embed_batch(const diar_checkpoint *m, const float *audio, const float *masks, int nw, float *emb)
 {
     @autoreleasepool {
         if (diar_ready()) return -1;
-        static float fbank[998 * 80];
-        const int frames = diar_fbank(audio, DIAR_SAMPLES, fbank);
-        if (frames != 998) return -1;
+        if (nw < 1 || nw > EMB_B) return -1;
+        const int prof = getenv("DIAR_PROFILE") != NULL; double p0 = now_s(), p1 = 0, p2 = 0;
         float *xt = DZ.ea.contents;
-        for (int f = 0; f < 80; ++f)
-            for (int i = 0; i < 998; ++i) xt[(size_t)f * 998 + i] = fbank[(size_t)i * 80 + f];
+        for (int w = 0; w < nw; ++w) {
+            float *fbank = FBANK + (size_t)w * 998 * 80, *xw = xt + (size_t)w * 80 * 998;
+            if (diar_fbank(audio + (size_t)w * DIAR_SAMPLES, DIAR_SAMPLES, fbank) != 998) return -1;
+            for (int f = 0; f < 80; ++f)
+                for (int i = 0; i < 998; ++i) xw[(size_t)f * 998 + i] = fbank[(size_t)i * 80 + f];
+        }
         int h = 80, t = 998, ci = 1, nh, nt;
         id<MTLBuffer> x = DZ.ea, y = DZ.eb, z = DZ.ec, sc = DZ.es;
         enc e;
+        p1 = now_s();
         begin(&e);
-        if (conv2(&e, m, "resnet.conv1", "resnet.bn1", x, h, t, 1, 32, 3, 1, 1, y, &nh, &nt)) { finish(&e); return -1; }
+        if (conv2(&e, m, "resnet.conv1", "resnet.bn1", x, h, t, 1, 32, 3, 1, 1, y, &nh, &nt, nw, nil, 0, 0, NULL)) { finish(&e); return -1; }
         { id<MTLBuffer> tmp = x; x = y; y = tmp; }
         ci = 32;
         const int blocks[] = {3, 4, 6, 3};
@@ -855,52 +916,67 @@ int diar_embed(const diar_checkpoint *m, const float *audio, const float *masks,
                 int zh, zt;
                 snprintf(base, sizeof base, "resnet.layer%d.%d.conv1", stage + 1, b);
                 snprintf(bnb, sizeof bnb, "resnet.layer%d.%d.bn1", stage + 1, b);
-                if (conv2(&e, m, base, bnb, x, h, t, ci, co, 3, stride, 1, y, &nh, &nt)) { finish(&e); return -1; }
+                id<MTLBuffer> f1 = nil, f2 = nil;
+                if (conv2(&e, m, base, bnb, x, h, t, ci, co, 3, stride, 1, y, &nh, &nt, nw, nil, 0, 1, &f1)) { finish(&e); return -1; }
                 snprintf(base, sizeof base, "resnet.layer%d.%d.conv2", stage + 1, b);
                 snprintf(bnb, sizeof bnb, "resnet.layer%d.%d.bn2", stage + 1, b);
-                if (conv2(&e, m, base, bnb, y, nh, nt, co, co, 3, 1, 0, z, &zh, &zt)) { finish(&e); return -1; }
+                if (conv2(&e, m, base, bnb, y, nh, nt, co, co, 3, 1, 0, z, &zh, &zt, nw, f1, 2, 1, &f2)) { finish(&e); return -1; }
                 id<MTLBuffer> skip = x;
                 if (stride != 1 || ci != co) {
                     snprintf(base, sizeof base, "resnet.layer%d.%d.shortcut.0", stage + 1, b);
                     snprintf(bnb, sizeof bnb, "resnet.layer%d.%d.shortcut.1", stage + 1, b);
-                    if (conv2(&e, m, base, bnb, x, h, t, ci, co, 1, stride, 0, sc, &zh, &zt)) { finish(&e); return -1; }
+                    if (conv2(&e, m, base, bnb, x, h, t, ci, co, 1, stride, 0, sc, &zh, &zt, nw, nil, 0, 0, NULL)) { finish(&e); return -1; }
                     skip = sc;
                 }
-                const uint32_t n = (uint32_t)((size_t)nh * nt * co);
-                use(&e, @"add_relu"); arg(&e, fbv(z, 0), 0); arg(&e, fbv(skip, 0), 1); val(&e, &n, 4, 2);
-                grid1(&e, @"add_relu", n);
+                const uint32_t n = (uint32_t)((size_t)nh * nt * co * nw);
+                const uint32_t nco[2] = {n, (uint32_t)co};
+                use(&e, @"add_bn_relu"); arg(&e, fbv(z, 0), 0); arg(&e, fbv(skip, 0), 1); arg(&e, fbv(f2, 0), 2); val(&e, nco, 8, 3);
+                grid1(&e, @"add_bn_relu", n);
                 { id<MTLBuffer> tmp = x; x = z; z = tmp; }
                 h = nh; t = nt; ci = co;
             }
         if (finish(&e)) return -1;
+        p2 = now_s();
         if (h != 10 || t != 125 || ci != 256) return -1;
-        const float *feat = x.contents;
+        const float *feat_all = x.contents;
         const float *pw = wt(m, "resnet.seg_1.weight", 2, 256, 5120, 0, 0), *pb = wt(m, "resnet.seg_1.bias", 1, 256, 0, 0, 0);
         if (!pw || !pb) return -1;
-        for (int s = 0; s < 3; ++s) {
+        __block int bad = 0;
+        dispatch_apply((size_t)nw * 3, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t ws) {
+            const int w = (int)(ws / 3), s = (int)(ws % 3), tt = 125;
+            const float *feat = feat_all + (size_t)w * 10 * tt * 256, *mk = masks + (size_t)w * DIAR_FRAMES * 3;
+            float *out = emb + (size_t)w * 768 + s * 256;
             float weights[125], stats[5120];
             double v1 = 1e-8, v2 = 0;
-            for (int i = 0; i < t; ++i) {
-                weights[i] = masks[(size_t)(i * DIAR_FRAMES / t) * 3 + s];
+            for (int i = 0; i < tt; ++i) {
+                weights[i] = mk[(size_t)(i * DIAR_FRAMES / tt) * 3 + s];
                 v1 += weights[i];
                 v2 += weights[i] * weights[i];
             }
-            if (v1 < 0.5) { for (int j = 0; j < 256; ++j) emb[s * 256 + j] = NAN; continue; }
+            if (v1 < 0.5) { for (int j = 0; j < 256; ++j) out[j] = NAN; return; }
             for (int c = 0; c < 256; ++c)
                 for (int f = 0; f < 10; ++f) {
                     const int d = c * 10 + f;
                     double mean = 0, var = 0;
-                    for (int i = 0; i < t; ++i) mean += feat[((size_t)f * t + i) * 256 + c] * weights[i];
+                    for (int i = 0; i < tt; ++i) mean += feat[((size_t)f * tt + i) * 256 + c] * weights[i];
                     mean /= v1;
-                    for (int i = 0; i < t; ++i) { const double a = feat[((size_t)f * t + i) * 256 + c] - mean; var += a * a * weights[i]; }
+                    for (int i = 0; i < tt; ++i) { const double a = feat[((size_t)f * tt + i) * 256 + c] - mean; var += a * a * weights[i]; }
                     stats[d] = (float)mean;
                     stats[2560 + d] = (float)sqrt(var / (v1 - v2 / v1 + 1e-8));
                 }
             for (int j = 0; j < 256; ++j) {
-                emb[s * 256 + j] = diar_dot(stats, pw + (size_t)j * 5120, 5120) + pb[j];
-                if (!isfinite(emb[s * 256 + j])) return -1;
+                out[j] = diar_dot(stats, pw + (size_t)j * 5120, 5120) + pb[j];
+                if (!isfinite(out[j])) bad = 1;
             }
-        }
+        });
+        if (prof) fprintf(stderr, "[diar-prof] embed nw=%d fbank %.1f ms, resnet %.1f ms, pooling %.1f ms\n", nw,
+                          1e3 * (p1 - p0), 1e3 * (p2 - p1), 1e3 * (now_s() - p2));
+        if (bad) return -1;
     }
     return 0;
+}
+
+int diar_embed(const diar_checkpoint *m, const float *audio, const float *masks, float *emb)
+{
+    return diar_embed_batch(m, audio, masks, 1, emb);
 }

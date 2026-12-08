@@ -24,6 +24,29 @@ kernel void gemm_nt(device half *A [[buffer(0)]], device half *B [[buffer(1)]], 
   op.run(ta, tb, tc);
 }
 
+// gemm_nt with other tile shapes, chosen per machine (gemm() in qwen3_asr_metal.m; Q3_GEMM_TILE overrides): the same
+// result whatever the tile (matmul2d), only the speed differs. `--bench` with Q3_BENCH_GEMM=1 times every one.
+#define Q3_GEMM_TILE(NAME, TM, TN, SG) \
+kernel void NAME(device half *A [[buffer(0)]], device half *B [[buffer(1)]], device float *C [[buffer(2)]], \
+                 constant GemmArgs &g [[buffer(3)]], uint3 tg [[threadgroup_position_in_grid]]) { \
+  tensor<device half, dextents<int32_t, 2>, tensor_inline> a(A, dextents<int32_t, 2>(g.k, g.m)); \
+  tensor<device half, dextents<int32_t, 2>, tensor_inline> b(B, dextents<int32_t, 2>(g.k, g.n)); \
+  tensor<device float, dextents<int32_t, 2>, tensor_inline> c(C, dextents<int32_t, 2>(g.n, g.m)); \
+  constexpr auto d = matmul2d_descriptor(TM, TN, static_cast<int>(dynamic_extent), false, true, false); \
+  matmul2d<d, execution_simdgroups<SG>> op; \
+  auto ta = a.slice(0, tg.y * TM); auto tb = b.slice(0, tg.x * TN); auto tc = c.slice(tg.x * TN, tg.y * TM); \
+  op.run(ta, tb, tc); }
+Q3_GEMM_TILE(gemm_nt_16x16s1, 16, 16, 1)
+Q3_GEMM_TILE(gemm_nt_8x16s1, 8, 16, 1)
+Q3_GEMM_TILE(gemm_nt_32x16s1, 32, 16, 1)
+Q3_GEMM_TILE(gemm_nt_32x16s2, 32, 16, 2)
+Q3_GEMM_TILE(gemm_nt_32x32s1, 32, 32, 1)
+Q3_GEMM_TILE(gemm_nt_32x32s4, 32, 32, 4)
+Q3_GEMM_TILE(gemm_nt_64x32s2, 64, 32, 2)
+Q3_GEMM_TILE(gemm_nt_64x64s4, 64, 64, 4)
+Q3_GEMM_TILE(gemm_nt_128x32s4, 128, 32, 4)
+Q3_GEMM_TILE(gemm_nt_128x64s4, 128, 64, 4)
+
 inline float erf_as(float x) {
   const float s = x < 0.f ? -1.f : 1.f;
   x = fabs(x);
@@ -243,6 +266,58 @@ kernel void qmv(device const uint4 *q [[buffer(0)]], device const ushort *s [[bu
     float v = simd_sum(acc[b]);
     if (lane == 0) y[(size_t)b * p.x + row] = v;
   }
+}
+
+// qmv with R rows per simdgroup, nb <= 8: each activation load is used for R rows (the one-row kernel read 64 bytes of
+// activations per 16 bytes of weights). Every row sums in the same order as qmv: identical results.
+template <uint R>
+inline void qmv_rows(device const uint4 *q, device const ushort *s, device const ushort *z, device const float4 *x,
+                     device float *y, constant uint4 &p, uint row0, uint lane) {
+  uint cols = p.y, nb = p.z, n16 = cols / 16, G = cols / 64;
+  float acc[R][8];
+  for (uint r = 0; r < R; ++r) for (uint b = 0; b < 8; ++b) acc[r][b] = 0;
+  for (uint c = lane; c < n16; c += 32) {
+    float4 w[R][4]; float sc[R], zb[R];
+    for (uint r = 0; r < R; ++r) {
+      uint row = min(row0 + r, p.x - 1);
+      uint4 u = q[(size_t)row * n16 + c];
+      sc[r] = bf(s[(size_t)row * G + (c >> 2)]); zb[r] = bf(z[(size_t)row * G + (c >> 2)]);
+      w[r][0] = float4(u.x & 255, (u.x >> 8) & 255, (u.x >> 16) & 255, u.x >> 24);
+      w[r][1] = float4(u.y & 255, (u.y >> 8) & 255, (u.y >> 16) & 255, u.y >> 24);
+      w[r][2] = float4(u.z & 255, (u.z >> 8) & 255, (u.z >> 16) & 255, u.z >> 24);
+      w[r][3] = float4(u.w & 255, (u.w >> 8) & 255, (u.w >> 16) & 255, u.w >> 24);
+    }
+    for (uint b = 0; b < nb; ++b) {
+      device const float4 *xv = x + (size_t)b * (cols / 4) + c * 4;
+      float4 x0 = xv[0], x1 = xv[1], x2 = xv[2], x3 = xv[3];
+      float t = dot(x0 + x1 + x2 + x3, float4(1));
+      for (uint r = 0; r < R; ++r) {
+        float d = dot(w[r][0], x0) + dot(w[r][1], x1) + dot(w[r][2], x2) + dot(w[r][3], x3);
+        acc[r][b] += sc[r] * d + zb[r] * t;
+      }
+    }
+  }
+  for (uint r = 0; r < R; ++r) {
+    if (row0 + r >= p.x) break;
+    for (uint b = 0; b < nb; ++b) {
+      float v = simd_sum(acc[r][b]);
+      if (lane == 0) y[(size_t)b * p.x + row0 + r] = v;
+    }
+  }
+}
+kernel void qmv4(device const uint4 *q [[buffer(0)]], device const ushort *s [[buffer(1)]], device const ushort *z [[buffer(2)]],
+                 device const float4 *x [[buffer(3)]], device float *y [[buffer(4)]], constant uint4 &p [[buffer(5)]],
+                 uint tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+                 uint sg [[simdgroup_index_in_threadgroup]], uint nsg [[simdgroups_per_threadgroup]]) {
+  uint row0 = (tg * nsg + sg) * 4; if (row0 >= p.x) return;
+  qmv_rows<4>(q, s, z, x, y, p, row0, lane);
+}
+kernel void qmv2(device const uint4 *q [[buffer(0)]], device const ushort *s [[buffer(1)]], device const ushort *z [[buffer(2)]],
+                 device const float4 *x [[buffer(3)]], device float *y [[buffer(4)]], constant uint4 &p [[buffer(5)]],
+                 uint tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+                 uint sg [[simdgroup_index_in_threadgroup]], uint nsg [[simdgroups_per_threadgroup]]) {
+  uint row0 = (tg * nsg + sg) * 2; if (row0 >= p.x) return;
+  qmv_rows<2>(q, s, z, x, y, p, row0, lane);
 }
 
 kernel void embed(device const uint *q [[buffer(0)]], device const ushort *s [[buffer(1)]], device const ushort *z [[buffer(2)]],
